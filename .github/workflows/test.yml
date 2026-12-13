@@ -1,0 +1,60 @@
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+name: Test controller
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run controller tests and workflow policy checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run controller unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -v
+
+      - name: Validate workflow YAML and SHA pins
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+          import pathlib, re, yaml
+
+          sha_re = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+          wf_dir = pathlib.Path(".github/workflows")
+          files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+          assert files, "no workflow files found"
+          for path in files:
+              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{path}: not a YAML mapping"
+              jobs = data.get("jobs") or {}
+              for job_name, job in jobs.items():
+                  if not isinstance(job, dict):
+                      continue
+                  uses_list = []
+                  if "uses" in job:
+                      uses_list.append(job["uses"])
+                  for step in job.get("steps") or []:
+                      if isinstance(step, dict) and "uses" in step:
+                          uses_list.append(step["uses"])
+                  for uses in uses_list:
+                      assert isinstance(uses, str), f"{path}:{job_name}: non-string uses"
+                      if not uses.startswith("./"):
+                          assert "@" in uses, f"{path}:{job_name}: unpinned {uses}"
+                          assert sha_re.fullmatch(uses.rsplit("@", 1)[1]), f"{path}:{job_name}: not SHA-pinned {uses}"
+          print(f"Verified {len(files)} workflow files.")
+          PY

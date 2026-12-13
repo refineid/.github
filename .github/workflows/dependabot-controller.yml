@@ -1,0 +1,37 @@
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+name: Dependabot controller
+
+# Central read-only reconciliation sweep across the five RefineID repositories.
+# Inspects GitHub API metadata only (zero PR code checked out, zero write
+# permissions) and writes a per-PR decision summary every three hours.
+on:
+  schedule:
+    - cron: '7 */3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: dependabot-controller
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile:
+    name: Evaluate open Dependabot pull requests (dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out controller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run unit and denial tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -v
+
+      - name: Evaluate open Dependabot PRs across all five repos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/dependabot_reconcile.py
