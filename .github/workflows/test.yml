@@ -26,8 +26,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run controller unit tests
+      - name: Verify PyYAML and run controller tests (PyYAML backend)
+        run: |
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -v
+
+      - name: Run controller tests (Ruby Psych fallback backend)
+        env:
+          DEPENDABOT_FORCE_RUBY_YAML: '1'
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -v
+
+      - name: Lint workflows with pinned actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="1.7.12"
+          sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz" -o "$tmp/actionlint.tar.gz"
+          echo "${sha}  $tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+          "$tmp/actionlint" -color
 
       - name: Validate workflow YAML and SHA pins
         run: |

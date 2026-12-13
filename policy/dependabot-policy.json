@@ -1,13 +1,21 @@
 {
   "schema_version": 1,
-  "mode": "dry-run",
+  "mode": "enforce",
+  "app_bot_login": "refineid-dependabot-automerge[bot]",
   "maintainer": "petri-koistinen-refineid",
   "dependabot_bot_id": 49699333,
   "dependabot_login": "dependabot[bot]",
   "allowed_committer_logins": ["web-flow", "dependabot[bot]"],
   "max_commits_per_pr": 1,
   "max_files_per_pr": 10,
-  "allowed_update_types": ["version-update:semver-patch"],
+  "max_merges_per_repo_per_sweep": 1,
+  "max_rebases_per_pr": 3,
+  "rebase_timeout_hours": 12,
+  "persistent_unknown_hours": 24,
+  "allowed_update_types": [
+    "version-update:semver-patch",
+    "version-update:semver-minor"
+  ],
   "disallow_zero_major": true,
   "disallow_prerelease": true,
   "manual_review_package_patterns": [
@@ -66,23 +74,26 @@
     "refineid/core": {
       "object_format": "sha256",
       "default_branch": "main",
+      "allow_triage": true,
+      "allow_automerge": true,
       "ecosystems": {
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify-cargo"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
         "github_actions": {
           "branch_prefix": "dependabot/github_actions/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify-actions"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
-          "allowed_workflow_files": [],
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "allowed_workflow_files": [
+            ".github/workflows/core-quality.yml"
+          ],
           "excluded_workflow_files": [
             ".github/workflows/codeql.yml",
-            ".github/workflows/core-quality.yml",
             ".github/workflows/dependabot-overdue.yml",
             ".github/workflows/dependabot-verify.yml",
             ".github/workflows/dependency-audit.yml"
@@ -93,22 +104,25 @@
     "refineid/unix": {
       "object_format": "sha256",
       "default_branch": "main",
+      "allow_triage": true,
+      "allow_automerge": true,
       "ecosystems": {
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
         "github_actions": {
           "branch_prefix": "dependabot/github_actions/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify-actions"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
-          "allowed_workflow_files": [],
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "allowed_workflow_files": [
+            ".github/workflows/ci.yml"
+          ],
           "excluded_workflow_files": [
-            ".github/workflows/ci.yml",
             ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml",
             ".github/workflows/dependabot-verify.yml",
@@ -123,22 +137,25 @@
     "refineid/windows": {
       "object_format": "sha256",
       "default_branch": "main",
+      "allow_triage": true,
+      "allow_automerge": true,
       "ecosystems": {
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
         "github_actions": {
           "branch_prefix": "dependabot/github_actions/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify-actions"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
-          "allowed_workflow_files": [],
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "allowed_workflow_files": [
+            ".github/workflows/ci.yml"
+          ],
           "excluded_workflow_files": [
-            ".github/workflows/ci.yml",
             ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml",
             ".github/workflows/dependabot-verify.yml",
@@ -151,12 +168,14 @@
     "refineid/android": {
       "object_format": "sha256",
       "default_branch": "main",
+      "allow_triage": true,
+      "allow_automerge": true,
       "ecosystems": {
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/check.yml",
           "required_jobs": ["check"],
-          "step_sha_pattern": "^Run the full quality floor on (?P<sha>[0-9a-f]{64})$",
+          "step_sha_pattern": "^Run the full quality floor on (?P<sha>{sha})$",
           "allowed_file_patterns": [
             "^native/(refineid-android-core|refineid-rapp-android|refineid-doc-sign-android)/Cargo\\.lock$"
           ]
@@ -165,14 +184,14 @@
           "branch_prefix": "dependabot/gradle/",
           "verifier_workflow_path": ".github/workflows/check.yml",
           "required_jobs": ["check"],
-          "step_sha_pattern": "^Run the full quality floor on (?P<sha>[0-9a-f]{64})$",
+          "step_sha_pattern": "^Run the full quality floor on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^gradle/libs\\.versions\\.toml$"]
         },
         "github_actions": {
           "branch_prefix": "dependabot/github_actions/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify-actions.yml",
           "required_jobs": ["verify-actions"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [],
           "excluded_workflow_files": [
             ".github/workflows/check.yml",
@@ -188,17 +207,20 @@
     "refineid/apple": {
       "object_format": "sha256",
       "default_branch": "main",
+      "allow_triage": true,
+      "allow_automerge": true,
       "ecosystems": {
         "github_actions": {
           "branch_prefix": "dependabot/github_actions/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify-actions"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>[0-9a-f]{64})$",
-          "allowed_workflow_files": [],
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "allowed_workflow_files": [
+            ".github/workflows/swift.yml"
+          ],
           "excluded_workflow_files": [
             ".github/workflows/dependabot-overdue.yml",
-            ".github/workflows/dependabot-verify.yml",
-            ".github/workflows/swift.yml"
+            ".github/workflows/dependabot-verify.yml"
           ]
         }
       }

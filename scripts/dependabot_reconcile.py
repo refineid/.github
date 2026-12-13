@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 # Copyright 2026 Petri Koistinen
 # SPDX-License-Identifier: Apache-2.0
-"""Central read-only Dependabot reconciliation and decision controller.
+"""Central Dependabot reconciliation, triage, and guarded auto-merge controller.
 
 Evaluates open Dependabot pull requests across configured RefineID repositories
-using GitHub API metadata and raw blobs as data only (never checking out PR
-code or executing PR scripts). Emits a deterministic decision and full combined
-reason set for every candidate PR so no failure is hidden behind a policy hold.
+using GitHub API metadata and Git tree/blob objects as data only (never checking
+out PR code or executing PR scripts). In dry-run mode (default) it performs zero
+write calls; with `--apply` and `mode: enforce` it performs guarded squash merges
+(at most one per repo per sweep), bounded `@dependabot rebase` nudges on stale
+PRs, and deduplicated maintainer alerts on failures, conflicts, and review holds.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import dataclasses
+import datetime as dt
 import enum
 import hashlib
 import json
@@ -21,9 +25,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote
 
 try:
     import yaml as _yaml
@@ -38,15 +44,51 @@ EXTERNAL_ACTION_RE = re.compile(
 USES_LINE_RE = re.compile(
     r"^(?P<prefix>\s*(?:-\s*)?uses:\s*)(?P<quote>['\"]?)(?P<target>[^\s#'\"]+)(?P=quote)(?P<comment>\s*(?:#.*)?)$"
 )
+COMMENT_TAG_RE = re.compile(r"#\s*(?P<tag>v?(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){1,2}(?:[-+][0-9A-Za-z.-]+)?)\b")
 MAIN_POLICY_FORBIDDEN_MSG_RE = re.compile(
     r"(?mi)^(Co-authored-by|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by):|Generated with \[Claude Code\]"
 )
 CI_SKIP_RE = re.compile(r"(?i)\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]")
-# Strict stable SemVer (no prerelease `-...` or build `+...` suffixes).
-STABLE_SEMVER_RE = re.compile(r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)(?:\.(?P<patch>0|[1-9]\d*))?$")
+STRICT_SEMVER_RE = re.compile(
+    r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)$"
+)
+ACTIONS_SEMVER_RE = re.compile(
+    r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)(?:\.(?P<patch>0|[1-9]\d*))?$"
+)
+EXPRESSION_RE = re.compile(r"\$\{\{(?P<expr>.*?)\}\}", re.DOTALL)
+SECRETS_TOKEN_RE = re.compile(r"(?i)\bsecrets\b")
+MATRIX_RUNNER_RE = re.compile(r"^\$\{\{\s*matrix\.(?P<key>[A-Za-z0-9_-]+)\s*\}\}$")
+APPROVED_HOSTED_RUNNERS = frozenset({
+    "ubuntu-latest",
+    "ubuntu-24.04",
+    "ubuntu-24.04-arm",
+    "ubuntu-22.04",
+    "ubuntu-22.04-arm",
+    "windows-latest",
+    "windows-2025",
+    "windows-2022",
+    "macos-latest",
+    "macos-26",
+    "macos-15",
+    "macos-15-intel",
+    "macos-14",
+})
+SAFE_WORKFLOW_TRIGGERS = frozenset({"push", "pull_request", "workflow_dispatch", "schedule"})
+SAFE_PERMISSION_VALUES = frozenset({"read", "none"})
 HUMAN_HOLD_LABELS = frozenset({"do-not-merge", "hold", "manual-review"})
 DEPENDABOT_YAML_START_RE = re.compile(r"(?m)^---\s*\nupdated-dependencies:\s*\n")
 CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+VALID_ECOSYSTEMS = frozenset({"cargo", "gradle", "github_actions"})
+REBASE_STATE_PREFIX = "<!-- refineid-automerge-rebase-state:"
+REBASE_STATE_RE = re.compile(r"<!-- refineid-automerge-rebase-state:(\{.*?\}) -->", re.DOTALL)
+NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+LABEL_SPECS: dict[str, tuple[str, str]] = {
+    "dependency-failed": ("B60205", "Dependabot update failed verification or has merge conflicts"),
+    "dependency-major": ("D93F0B", "Major dependency update held for maintainer review"),
+    "dependency-review": ("FBCA04", "Dependabot update requires maintainer review"),
+}
+MANAGED_BOT_LABELS = frozenset(LABEL_SPECS.keys())
 
 
 class Decision(str, enum.Enum):
@@ -57,6 +99,47 @@ class Decision(str, enum.Enum):
     WAITING = "Waiting"
     STALE = "Stale"
     ELIGIBLE = "Eligible"
+
+
+class PolicyValidationError(ValueError):
+    """Raised when dependabot-policy.json fails strict schema/type validation."""
+
+
+class PaginationLimitError(RuntimeError):
+    """Raised when an API pagination safety bound is exceeded with more data remaining."""
+
+
+class GitHubApiError(RuntimeError):
+    """Structured GitHub REST API error preserving HTTP status, headers, and error codes."""
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        status: int | None,
+        message: str,
+        *,
+        errors: list[dict[str, Any]] | None = None,
+        retry_after: int | None = None,
+        rate_limit_remaining: int | None = None,
+        rate_limit_reset: int | None = None,
+    ) -> None:
+        super().__init__(f"gh api {method} {path} failed (HTTP {status}): {message}")
+        self.method = method
+        self.path = path
+        self.status = status
+        self.api_message = message
+        self.errors = errors or []
+        self.retry_after = retry_after
+        self.rate_limit_remaining = rate_limit_remaining
+        self.rate_limit_reset = rate_limit_reset
+
+    def has_error_code(self, code: str) -> bool:
+        return any(isinstance(e, dict) and e.get("code") == code for e in self.errors)
+
+
+class RateLimitError(GitHubApiError):
+    """Raised when GitHub primary or secondary rate limits are exhausted."""
 
 
 _RUBY_STRICT_YAML_SCRIPT = r"""
@@ -143,6 +226,7 @@ def _strict_yaml_load_ruby(text: str) -> Any:
         capture_output=True,
         text=True,
         check=False,
+        timeout=15,
     )
     if proc.returncode != 0:
         raise ValueError(f"YAML parse error: {proc.stderr.strip()}")
@@ -153,7 +237,8 @@ def strict_yaml_load(text: str) -> Any:
     """Parse a single YAML document strictly, rejecting duplicate keys, aliases, and custom tags."""
     if len(text) > 512_000:
         raise ValueError("YAML payload exceeds 512 KiB limit")
-    if _yaml is not None:
+    force_ruby = os.environ.get("DEPENDABOT_FORCE_RUBY_YAML") == "1"
+    if _yaml is not None and not force_ruby:
         return _strict_yaml_load_pyyaml(text)
     return _strict_yaml_load_ruby(text)
 
@@ -163,24 +248,198 @@ def sha_regex_for_format(object_format: str) -> re.Pattern[str]:
         return SHA256_RE
     if object_format == "sha1":
         return SHA1_RE
-    raise ValueError(f"Unsupported object_format: {object_format!r}")
+    raise PolicyValidationError(f"Unsupported object_format: {object_format!r}")
+
+
+def sha_hex_fragment_for_format(object_format: str) -> str:
+    if object_format == "sha256":
+        return "[0-9a-f]{64}"
+    if object_format == "sha1":
+        return "[0-9a-f]{40}"
+    raise PolicyValidationError(f"Unsupported object_format: {object_format!r}")
+
+
+def compile_step_sha_pattern(pattern: str, object_format: str) -> re.Pattern[str]:
+    """Compile `step_sha_pattern`, expanding `{sha}` from the repository's object format."""
+    if not isinstance(pattern, str) or not pattern:
+        raise PolicyValidationError("step_sha_pattern must be a non-empty string")
+    expanded = pattern.replace("{sha}", sha_hex_fragment_for_format(object_format))
+    try:
+        compiled = re.compile(expanded)
+    except re.error as exc:
+        raise PolicyValidationError(f"Invalid step_sha_pattern {pattern!r}: {exc}") from exc
+    if "sha" not in compiled.groupindex:
+        raise PolicyValidationError(f"step_sha_pattern missing (?P<sha>...) group: {pattern!r}")
+    return compiled
+
+
+def _require_bool(mapping: dict[str, Any], key: str, ctx: str) -> bool:
+    val = mapping.get(key)
+    if type(val) is not bool:
+        raise PolicyValidationError(f"{ctx}.{key} must be a JSON boolean, got {val!r}")
+    return val
+
+
+def _require_int(
+    mapping: dict[str, Any], key: str, ctx: str, *, min_value: int = 0, max_value: int | None = None
+) -> int:
+    val = mapping.get(key)
+    if type(val) is not int:
+        raise PolicyValidationError(f"{ctx}.{key} must be a JSON integer, got {val!r}")
+    if val < min_value or (max_value is not None and val > max_value):
+        raise PolicyValidationError(f"{ctx}.{key} out of range: {val}")
+    return val
+
+
+def _require_nonempty_str(mapping: dict[str, Any], key: str, ctx: str) -> str:
+    val = mapping.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise PolicyValidationError(f"{ctx}.{key} must be a non-empty string")
+    return val
+
+
+def validate_policy(policy: Any) -> None:
+    """Validate the full policy schema and types before any GitHub API calls."""
+    if not isinstance(policy, dict):
+        raise PolicyValidationError("Policy root must be a JSON object")
+    schema_version = _require_int(policy, "schema_version", "policy", min_value=1, max_value=1)
+    if schema_version != 1:
+        raise PolicyValidationError(f"Unsupported schema_version: {schema_version}")
+    mode = _require_nonempty_str(policy, "mode", "policy")
+    if mode not in ("dry-run", "enforce"):
+        raise PolicyValidationError(f"Unsupported policy.mode: {mode!r}")
+    _require_nonempty_str(policy, "app_bot_login", "policy")
+    _require_nonempty_str(policy, "maintainer", "policy")
+    _require_int(policy, "dependabot_bot_id", "policy", min_value=1)
+    _require_nonempty_str(policy, "dependabot_login", "policy")
+    _require_int(policy, "max_commits_per_pr", "policy", min_value=1, max_value=50)
+    _require_int(policy, "max_files_per_pr", "policy", min_value=1, max_value=100)
+    _require_int(policy, "max_merges_per_repo_per_sweep", "policy", min_value=0, max_value=20)
+    _require_int(policy, "max_rebases_per_pr", "policy", min_value=0, max_value=20)
+    if "rebase_timeout_hours" in policy:
+        _require_int(policy, "rebase_timeout_hours", "policy", min_value=1, max_value=168)
+    if "persistent_unknown_hours" in policy:
+        _require_int(policy, "persistent_unknown_hours", "policy", min_value=1, max_value=336)
+    _require_bool(policy, "disallow_zero_major", "policy")
+    _require_bool(policy, "disallow_prerelease", "policy")
+
+    for list_key in ("allowed_committer_logins", "allowed_update_types", "manual_review_package_patterns"):
+        val = policy.get(list_key)
+        if not isinstance(val, list) or not all(isinstance(x, str) and x for x in val):
+            raise PolicyValidationError(f"policy.{list_key} must be a list of non-empty strings")
+    for pat in policy["manual_review_package_patterns"]:
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise PolicyValidationError(f"Invalid manual_review_package_patterns regex {pat!r}: {exc}") from exc
+
+    repos = policy.get("repositories")
+    if not isinstance(repos, dict) or not repos:
+        raise PolicyValidationError("policy.repositories must be a non-empty object")
+    for repo, repo_cfg in repos.items():
+        ctx = f"repositories[{repo!r}]"
+        if not isinstance(repo, str) or "/" not in repo or not isinstance(repo_cfg, dict):
+            raise PolicyValidationError(f"{ctx} must be an owner/repo mapping")
+        obj_fmt = _require_nonempty_str(repo_cfg, "object_format", ctx)
+        sha_regex_for_format(obj_fmt)
+        _require_nonempty_str(repo_cfg, "default_branch", ctx)
+        _require_bool(repo_cfg, "allow_triage", ctx)
+        _require_bool(repo_cfg, "allow_automerge", ctx)
+        ecos = repo_cfg.get("ecosystems")
+        if not isinstance(ecos, dict) or not ecos:
+            raise PolicyValidationError(f"{ctx}.ecosystems must be a non-empty object")
+        for eco_name, eco_cfg in ecos.items():
+            ectx = f"{ctx}.ecosystems[{eco_name!r}]"
+            if eco_name not in VALID_ECOSYSTEMS:
+                raise PolicyValidationError(f"{ectx}: unrecognized ecosystem")
+            if not isinstance(eco_cfg, dict):
+                raise PolicyValidationError(f"{ectx} must be an object")
+            _require_nonempty_str(eco_cfg, "branch_prefix", ectx)
+            _require_nonempty_str(eco_cfg, "verifier_workflow_path", ectx)
+            req_jobs = eco_cfg.get("required_jobs")
+            if not isinstance(req_jobs, list) or not req_jobs or not all(isinstance(j, str) and j for j in req_jobs):
+                raise PolicyValidationError(f"{ectx}.required_jobs must be a non-empty string list")
+            compile_step_sha_pattern(_require_nonempty_str(eco_cfg, "step_sha_pattern", ectx), obj_fmt)
+            if eco_name == "github_actions":
+                for k in ("allowed_workflow_files", "excluded_workflow_files"):
+                    arr = eco_cfg.get(k)
+                    if not isinstance(arr, list) or not all(isinstance(x, str) and x for x in arr):
+                        raise PolicyValidationError(f"{ectx}.{k} must be a list of strings")
+            else:
+                pats = eco_cfg.get("allowed_file_patterns")
+                if not isinstance(pats, list) or not all(isinstance(x, str) and x for x in pats):
+                    raise PolicyValidationError(f"{ectx}.allowed_file_patterns must be a list of regex strings")
+                for p in pats:
+                    try:
+                        re.compile(p)
+                    except re.error as exc:
+                        raise PolicyValidationError(f"{ectx}.allowed_file_patterns invalid regex {p!r}: {exc}") from exc
+
+
+def parse_version_tuple(
+    version: str, *, allow_v_prefix: bool = False, allow_two_part: bool = False
+) -> tuple[int, int, int] | None:
+    """Parse a strict SemVer version (or optional v-prefixed 2/3-part Actions version)."""
+    rx = ACTIONS_SEMVER_RE if (allow_v_prefix or allow_two_part) else STRICT_SEMVER_RE
+    m = rx.fullmatch(version)
+    if not m:
+        return None
+    if not allow_v_prefix and version.startswith("v"):
+        return None
+    patch_str = m.group("patch")
+    if patch_str is None and not allow_two_part:
+        return None
+    return (int(m.group("major")), int(m.group("minor")), int(patch_str or "0"))
 
 
 def classify_version(
-    version: str, disallow_zero_major: bool, disallow_prerelease: bool
+    version: str,
+    disallow_zero_major: bool,
+    disallow_prerelease: bool,
+    *,
+    ecosystem: str = "cargo",
 ) -> list[str]:
-    """Conservatively validate a version string against SemVer 2.0.0 rules."""
-    reasons: list[str] = []
-    match = STABLE_SEMVER_RE.fullmatch(version)
-    if not match:
+    """Validate a single version string using ecosystem-appropriate SemVer rules."""
+    is_actions = ecosystem == "github_actions"
+    parsed = parse_version_tuple(version, allow_v_prefix=is_actions, allow_two_part=is_actions)
+    if parsed is None:
         if disallow_prerelease and "-" in version:
+            return ["prerelease_version"]
+        return ["unrecognized_version_format"]
+    if disallow_zero_major and parsed[0] == 0:
+        return ["zero_major_version"]
+    return []
+
+
+def classify_version_delta(
+    old_version: str,
+    new_version: str,
+    *,
+    disallow_zero_major: bool,
+    disallow_prerelease: bool,
+    ecosystem: str = "cargo",
+) -> tuple[str | None, list[str]]:
+    """Independently compute actual SemVer update type from old -> new versions."""
+    is_actions = ecosystem == "github_actions"
+    old_t = parse_version_tuple(old_version, allow_v_prefix=is_actions, allow_two_part=is_actions)
+    new_t = parse_version_tuple(new_version, allow_v_prefix=is_actions, allow_two_part=is_actions)
+    reasons: list[str] = []
+    if old_t is None or new_t is None:
+        if disallow_prerelease and ("-" in old_version or "-" in new_version):
             reasons.append("prerelease_version")
         else:
             reasons.append("unrecognized_version_format")
-        return reasons
-    if disallow_zero_major and int(match.group("major")) == 0:
+        return None, reasons
+    if disallow_zero_major and (old_t[0] == 0 or new_t[0] == 0):
         reasons.append("zero_major_version")
-    return reasons
+    if new_t <= old_t:
+        reasons.append("version_downgrade_or_equal")
+        return None, reasons
+    if new_t[0] > old_t[0]:
+        return "version-update:semver-major", reasons
+    if new_t[1] > old_t[1]:
+        return "version-update:semver-minor", reasons
+    return "version-update:semver-patch", reasons
 
 
 @dataclasses.dataclass(frozen=True)
@@ -188,6 +447,17 @@ class DependencyChange:
     name: str
     version: str
     update_type: str
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkflowPinChange:
+    location: str
+    action_ref: str
+    action_repo: str
+    old_sha: str
+    new_sha: str
+    old_comment_tag: str | None
+    new_comment_tag: str | None
 
 
 def parse_dependabot_metadata(
@@ -231,32 +501,67 @@ def parse_dependabot_metadata(
 def inspect_cargo_lock_delta(
     old_text: str,
     new_text: str,
-    declared_names: set[str],
+    declared_deps: list[DependencyChange],
     sensitive_res: list[re.Pattern[str]],
-) -> list[str]:
-    """Compare old and new Cargo.lock blobs as data to catch transitive/sensitive/source changes."""
+    allowed_update_types: set[str],
+    disallow_zero_major: bool,
+    disallow_prerelease: bool,
+) -> tuple[list[str], set[str]]:
+    """Verify Cargo.lock delta matches declared updates (versions, checksums, sources, deps)."""
     reasons: list[str] = []
+    matched_declared: set[str] = set()
     try:
         old_lock = tomllib.loads(old_text)
         new_lock = tomllib.loads(new_text)
     except Exception as exc:
-        return [f"cargo_lock_parse_error:{type(exc).__name__}"]
+        return [f"cargo_lock_parse_error:{type(exc).__name__}"], matched_declared
 
-    def _pkg_map(doc: dict[str, Any]) -> dict[str, list[tuple[str, str | None]]]:
-        pkgs: dict[str, list[tuple[str, str | None]]] = {}
-        for pkg in doc.get("package") or []:
+    # Reject any non-`package` top-level lockfile structure changes (e.g. version/metadata).
+    old_meta = {k: v for k, v in old_lock.items() if k != "package"}
+    new_meta = {k: v for k, v in new_lock.items() if k != "package"}
+    if old_meta != new_meta:
+        reasons.append("cargo_lock_non_package_section_changed")
+
+    PkgRecord = tuple[str, str | None, str | None, tuple[str, ...]]
+
+    def _pkg_map(doc: dict[str, Any]) -> tuple[dict[str, list[PkgRecord]], list[str]]:
+        pkgs: dict[str, list[PkgRecord]] = {}
+        errs: list[str] = []
+        raw_pkgs = doc.get("package")
+        if not isinstance(raw_pkgs, list):
+            return pkgs, ["cargo_lock_missing_package_list"]
+        for pkg in raw_pkgs:
             if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+                errs.append("cargo_lock_invalid_package_entry")
+                continue
+            extra_keys = set(pkg.keys()) - {"name", "version", "source", "checksum", "dependencies"}
+            if extra_keys:
+                errs.append(f"cargo_lock_unexpected_pkg_keys:{pkg['name']}")
                 continue
             name = pkg["name"]
             version = str(pkg.get("version", ""))
             source = pkg.get("source")
-            pkgs.setdefault(name, []).append((version, str(source) if source is not None else None))
+            checksum = pkg.get("checksum")
+            deps_raw = pkg.get("dependencies") or []
+            if not isinstance(deps_raw, list) or not all(isinstance(d, str) for d in deps_raw):
+                errs.append(f"cargo_lock_invalid_deps:{name}")
+                continue
+            rec: PkgRecord = (
+                version,
+                str(source) if source is not None else None,
+                str(checksum) if checksum is not None else None,
+                tuple(sorted(deps_raw)),
+            )
+            pkgs.setdefault(name, []).append(rec)
         for vals in pkgs.values():
             vals.sort()
-        return pkgs
+        return pkgs, errs
 
-    old_pkgs = _pkg_map(old_lock)
-    new_pkgs = _pkg_map(new_lock)
+    old_pkgs, old_errs = _pkg_map(old_lock)
+    new_pkgs, new_errs = _pkg_map(new_lock)
+    reasons.extend(old_errs + new_errs)
+    if old_errs or new_errs:
+        return reasons, matched_declared
 
     added = sorted(set(new_pkgs) - set(old_pkgs))
     removed = sorted(set(old_pkgs) - set(new_pkgs))
@@ -265,34 +570,420 @@ def inspect_cargo_lock_delta(
     if removed:
         reasons.append(f"cargo_lock_packages_removed:{','.join(removed[:5])}")
 
+    declared_by_name: dict[str, list[DependencyChange]] = {}
+    for dep in declared_deps:
+        declared_by_name.setdefault(dep.name, []).append(dep)
+
     changed_pkgs: list[str] = []
     for name in sorted(set(old_pkgs) & set(new_pkgs)):
         if old_pkgs[name] == new_pkgs[name]:
             continue
         changed_pkgs.append(name)
-        old_sources = {src for _, src in old_pkgs[name]}
-        new_sources = {src for _, src in new_pkgs[name]}
-        if old_sources != new_sources or any(s not in (None, CRATES_IO_SOURCE) for s in new_sources):
-            reasons.append(f"cargo_lock_source_changed:{name}")
         if any(rx.search(name) for rx in sensitive_res):
             reasons.append(f"cargo_lock_sensitive_package_changed:{name}")
 
-    undeclared = [n for n in changed_pkgs if n not in declared_names]
-    if undeclared:
-        reasons.append(f"cargo_lock_undeclared_transitive_change:{','.join(undeclared[:5])}")
+        old_entries = old_pkgs[name]
+        new_entries = new_pkgs[name]
+        if len(old_entries) != len(new_entries):
+            reasons.append(f"cargo_lock_multiplicity_changed:{name}")
+            continue
+
+        # Identify the exact changed entries using multiset difference.
+        old_counter = collections.Counter(old_entries)
+        new_counter = collections.Counter(new_entries)
+        removed_entries = list((old_counter - new_counter).elements())
+        added_entries = list((new_counter - old_counter).elements())
+
+        if len(removed_entries) != 1 or len(added_entries) != 1:
+            reasons.append(f"cargo_lock_ambiguous_multiversion_change:{name}")
+            continue
+
+        old_ver, old_src, old_cksum, old_deps = removed_entries[0]
+        new_ver, new_src, new_cksum, new_deps = added_entries[0]
+
+        if old_src != new_src or new_src not in (None, CRATES_IO_SOURCE):
+            reasons.append(f"cargo_lock_source_changed:{name}")
+        if new_src == CRATES_IO_SOURCE and (not new_cksum or not SHA256_RE.fullmatch(new_cksum)):
+            reasons.append(f"cargo_lock_invalid_checksum:{name}")
+
+        def _parse_edge(edge: str) -> tuple[str, str | None]:
+            parts = edge.split(" ", 1)
+            return parts[0], parts[1] if len(parts) == 2 else None
+
+        def _validate_dep_edges(
+            pkg_name: str, prev_deps: tuple[str, ...], next_deps: tuple[str, ...]
+        ) -> bool:
+            if prev_deps == next_deps:
+                return True
+            prev_set = set(prev_deps)
+            next_set = set(next_deps)
+            removed_edges = sorted(prev_set - next_set)
+            added_edges = sorted(next_set - prev_set)
+            # Only permit exact 1-to-1 version-suffix substitutions on declared dependencies.
+            if len(removed_edges) != len(added_edges):
+                return False
+            rem_by_crate: dict[str, list[str | None]] = {}
+            add_by_crate: dict[str, list[str | None]] = {}
+            for e in removed_edges:
+                cn, cv = _parse_edge(e)
+                rem_by_crate.setdefault(cn, []).append(cv)
+            for e in added_edges:
+                cn, cv = _parse_edge(e)
+                add_by_crate.setdefault(cn, []).append(cv)
+            if set(rem_by_crate.keys()) != set(add_by_crate.keys()):
+                return False
+            if not set(rem_by_crate.keys()).issubset(set(declared_by_name.keys())):
+                return False
+            for cn in rem_by_crate:
+                if len(rem_by_crate[cn]) != len(add_by_crate[cn]):
+                    return False
+                # Every replacement edge must carry the declared target version (or disambiguated version).
+                decl_versions = {d.version for d in declared_by_name[cn]}
+                if not all(v is not None and v.split(" ", 1)[0] in decl_versions for v in add_by_crate[cn]):
+                    return False
+            return True
+
+        # Same version modified (checksum or dependency-edge tampering on an unchanged version!).
+        if old_ver == new_ver:
+            if old_cksum != new_cksum:
+                reasons.append(f"cargo_lock_checksum_changed_without_version_bump:{name}@{old_ver}")
+            if not _validate_dep_edges(name, old_deps, new_deps):
+                reasons.append(f"cargo_lock_deps_changed_without_version_bump:{name}@{old_ver}")
+            continue
+
+        # Version changed: also verify dependency graph did not silently add/remove dependencies!
+        if not _validate_dep_edges(name, old_deps, new_deps):
+            reasons.append(f"cargo_lock_dependency_graph_changed:{name}")
+
+        # Version changed: must match declared metadata and actual SemVer delta!
+        decls = declared_by_name.get(name)
+        if not decls:
+            reasons.append(f"cargo_lock_undeclared_transitive_change:{name}")
+            continue
+        if len(decls) != 1:
+            reasons.append(f"cargo_lock_ambiguous_declared_dependency:{name}")
+            continue
+        decl = decls[0]
+        if decl.version != new_ver:
+            reasons.append(f"cargo_lock_version_mismatch:{name}:declared={decl.version}:actual={new_ver}")
+            continue
+
+        actual_type, delta_reasons = classify_version_delta(
+            old_ver,
+            new_ver,
+            disallow_zero_major=disallow_zero_major,
+            disallow_prerelease=disallow_prerelease,
+            ecosystem="cargo",
+        )
+        for dr in delta_reasons:
+            reasons.append(f"cargo_lock_{dr}:{name}@{old_ver}->{new_ver}")
+        if actual_type is None or actual_type not in allowed_update_types:
+            reasons.append(f"cargo_lock_disallowed_delta:{name}:{old_ver}->{new_ver}:{actual_type}")
+        elif actual_type != decl.update_type:
+            reasons.append(
+                f"cargo_lock_update_type_mismatch:{name}:declared={decl.update_type}:actual={actual_type}"
+            )
+        else:
+            matched_declared.add(name)
+
     if not changed_pkgs and not added and not removed:
         reasons.append("cargo_lock_no_package_version_change")
+    return reasons, matched_declared
+
+
+def _gradle_library_coord(entry: Any) -> tuple[str | None, str | None, str | None]:
+    """Return `(coordinate, version_ref, inline_version)` for a `[libraries]` entry."""
+    if isinstance(entry, str):
+        parts = entry.split(":")
+        if len(parts) == 3 and all(parts):
+            return f"{parts[0]}:{parts[1]}", None, parts[2]
+        return None, None, None
+    if not isinstance(entry, dict):
+        return None, None, None
+    allowed_keys = {"module", "group", "name", "version"}
+    if not set(entry.keys()).issubset(allowed_keys):
+        return None, None, None
+    if "module" in entry:
+        if "group" in entry or "name" in entry or not isinstance(entry["module"], str):
+            return None, None, None
+        coord = entry["module"]
+    elif "group" in entry and "name" in entry:
+        if not isinstance(entry["group"], str) or not isinstance(entry["name"], str):
+            return None, None, None
+        coord = f"{entry['group']}:{entry['name']}"
+    else:
+        return None, None, None
+
+    ver = entry.get("version")
+    if ver is None:
+        return coord, None, None
+    if isinstance(ver, str):
+        return coord, None, ver
+    if isinstance(ver, dict) and set(ver.keys()) == {"ref"} and isinstance(ver["ref"], str):
+        return coord, ver["ref"], None
+    return None, None, None
+
+
+def _gradle_plugin_coord(entry: Any) -> tuple[str | None, str | None, str | None]:
+    """Return `(plugin_id, version_ref, inline_version)` for a `[plugins]` entry."""
+    if isinstance(entry, str):
+        parts = entry.split(":")
+        if len(parts) == 2 and all(parts):
+            return parts[0], None, parts[1]
+        return None, None, None
+    if not isinstance(entry, dict):
+        return None, None, None
+    if not set(entry.keys()).issubset({"id", "version"}) or not isinstance(entry.get("id"), str):
+        return None, None, None
+    pid = entry["id"]
+    ver = entry.get("version")
+    if isinstance(ver, str):
+        return pid, None, ver
+    if isinstance(ver, dict) and set(ver.keys()) == {"ref"} and isinstance(ver["ref"], str):
+        return pid, ver["ref"], None
+    return None, None, None
+
+
+def inspect_gradle_catalog_delta(
+    old_text: str,
+    new_text: str,
+    declared_deps: list[DependencyChange],
+    sensitive_res: list[re.Pattern[str]],
+    allowed_update_types: set[str],
+    disallow_zero_major: bool,
+    disallow_prerelease: bool,
+) -> tuple[list[str], set[str]]:
+    """Conservatively verify `gradle/libs.versions.toml` changes against declared updates."""
+    reasons: list[str] = []
+    matched_declared: set[str] = set()
+    try:
+        old_cat = tomllib.loads(old_text)
+        new_cat = tomllib.loads(new_text)
+    except Exception as exc:
+        return [f"gradle_catalog_parse_error:{type(exc).__name__}"], matched_declared
+
+    allowed_sections = {"versions", "libraries", "plugins", "bundles"}
+    if set(old_cat.keys()) != set(new_cat.keys()) or not set(new_cat.keys()).issubset(allowed_sections):
+        return ["gradle_catalog_sections_changed"], matched_declared
+    if old_cat.get("bundles") != new_cat.get("bundles"):
+        reasons.append("gradle_catalog_bundles_changed")
+
+    old_versions = old_cat.get("versions") or {}
+    new_versions = new_cat.get("versions") or {}
+    old_libs = old_cat.get("libraries") or {}
+    new_libs = new_cat.get("libraries") or {}
+    old_plugins = old_cat.get("plugins") or {}
+    new_plugins = new_cat.get("plugins") or {}
+    if not all(isinstance(x, dict) for x in (old_versions, new_versions, old_libs, new_libs, old_plugins, new_plugins)):
+        return ["gradle_catalog_invalid_table_type"], matched_declared
+
+    if set(old_versions.keys()) != set(new_versions.keys()):
+        reasons.append("gradle_catalog_version_keys_changed")
+    if set(old_libs.keys()) != set(new_libs.keys()):
+        reasons.append("gradle_catalog_library_aliases_changed")
+    if set(old_plugins.keys()) != set(new_plugins.keys()):
+        reasons.append("gradle_catalog_plugin_aliases_changed")
+    if reasons:
+        return reasons, matched_declared
+
+    def _normalize_gradle_alias(alias: str) -> str:
+        # Gradle AliasNormalizer normalizes '-', '_', and '.' separators equivalently (case-insensitive).
+        return re.sub(r"[-_.]+", ".", alias.strip()).lower()
+
+    norm_to_vkey: dict[str, str] = {}
+    for vkey in sorted(old_versions.keys()):
+        nkey = _normalize_gradle_alias(vkey)
+        if nkey in norm_to_vkey:
+            reasons.append(f"gradle_catalog_version_alias_collision:{norm_to_vkey[nkey]}~{vkey}")
+        norm_to_vkey[nkey] = vkey
+    if reasons:
+        return reasons, matched_declared
+
+    changed_version_keys: dict[str, tuple[str, str, str]] = {}  # norm_key -> (raw_key, ov, nv)
+    for vkey in sorted(old_versions.keys()):
+        ov, nv = old_versions[vkey], new_versions[vkey]
+        if ov == nv:
+            continue
+        if not isinstance(ov, str) or not isinstance(nv, str):
+            reasons.append(f"gradle_catalog_complex_version_constraint:{vkey}")
+            continue
+        changed_version_keys[_normalize_gradle_alias(vkey)] = (vkey, ov, nv)
+
+    # Resolve all affected libraries and plugins (either via changed version.ref or inline version).
+    affected_coords: list[tuple[str, str, str]] = []  # (coordinate, old_ver, new_ver)
+    referenced_changed_vkeys: set[str] = set()
+
+    for section_name, old_tbl, new_tbl, parser in (
+        ("libraries", old_libs, new_libs, _gradle_library_coord),
+        ("plugins", old_plugins, new_plugins, _gradle_plugin_coord),
+    ):
+        for alias in sorted(old_tbl.keys()):
+            o_coord, o_ref, o_inline = parser(old_tbl[alias])
+            n_coord, n_ref, n_inline = parser(new_tbl[alias])
+            if o_coord is None or n_coord is None:
+                if old_tbl[alias] != new_tbl[alias]:
+                    reasons.append(f"gradle_catalog_unparseable_{section_name}_entry:{alias}")
+                continue
+            o_nref = _normalize_gradle_alias(o_ref) if o_ref is not None else None
+            n_nref = _normalize_gradle_alias(n_ref) if n_ref is not None else None
+            if o_coord != n_coord or o_nref != n_nref:
+                reasons.append(f"gradle_catalog_coordinate_or_ref_changed:{section_name}.{alias}")
+                continue
+            if o_inline != n_inline:
+                if o_inline is None or n_inline is None:
+                    reasons.append(f"gradle_catalog_version_shape_changed:{section_name}.{alias}")
+                    continue
+                affected_coords.append((o_coord, o_inline, n_inline))
+            elif o_nref is not None and o_nref in changed_version_keys:
+                referenced_changed_vkeys.add(o_nref)
+                _, ov, nv = changed_version_keys[o_nref]
+                affected_coords.append((o_coord, ov, nv))
+
+    unreferenced_vkeys = sorted(
+        changed_version_keys[nk][0]
+        for nk in (set(changed_version_keys.keys()) - referenced_changed_vkeys)
+    )
+    if unreferenced_vkeys:
+        reasons.append(f"gradle_catalog_unreferenced_version_changed:{','.join(unreferenced_vkeys[:5])}")
+    if not affected_coords and not reasons:
+        reasons.append("gradle_catalog_no_dependency_version_change")
+        return reasons, matched_declared
+
+    declared_by_name: dict[str, list[DependencyChange]] = {}
+    for dep in declared_deps:
+        declared_by_name.setdefault(dep.name, []).append(dep)
+
+    for coord, old_ver, new_ver in affected_coords:
+        if any(rx.search(coord) for rx in sensitive_res):
+            reasons.append(f"gradle_catalog_sensitive_package_changed:{coord}")
+        decls = declared_by_name.get(coord)
+        if not decls:
+            reasons.append(f"gradle_catalog_undeclared_dependency_changed:{coord}")
+            continue
+        if len(decls) != 1:
+            reasons.append(f"gradle_catalog_ambiguous_declared_dependency:{coord}")
+            continue
+        decl = decls[0]
+        if decl.version != new_ver:
+            reasons.append(f"gradle_catalog_version_mismatch:{coord}:declared={decl.version}:actual={new_ver}")
+            continue
+        actual_type, delta_reasons = classify_version_delta(
+            old_ver,
+            new_ver,
+            disallow_zero_major=disallow_zero_major,
+            disallow_prerelease=disallow_prerelease,
+            ecosystem="gradle",
+        )
+        for dr in delta_reasons:
+            reasons.append(f"gradle_catalog_{dr}:{coord}@{old_ver}->{new_ver}")
+        if actual_type is None or actual_type not in allowed_update_types:
+            reasons.append(f"gradle_catalog_disallowed_delta:{coord}:{old_ver}->{new_ver}:{actual_type}")
+        elif actual_type != decl.update_type:
+            reasons.append(
+                f"gradle_catalog_update_type_mismatch:{coord}:declared={decl.update_type}:actual={actual_type}"
+            )
+        else:
+            matched_declared.add(coord)
+
+    return reasons, matched_declared
+
+
+def _extract_workflow_triggers(doc: dict[Any, Any]) -> tuple[set[str] | None, str | None]:
+    present = [k for k in ("on", True, "true") if k in doc]
+    if len(present) > 1:
+        return None, "workflow_duplicate_on_key"
+    if not present:
+        return None, "workflow_missing_triggers"
+    raw_on = doc[present[0]]
+    if isinstance(raw_on, str):
+        return {raw_on}, None
+    if isinstance(raw_on, list) and raw_on and all(isinstance(x, str) for x in raw_on):
+        return set(raw_on), None
+    if isinstance(raw_on, dict) and raw_on and all(isinstance(k, str) for k in raw_on.keys()):
+        return set(raw_on.keys()), None
+    return None, "workflow_invalid_triggers"
+
+
+def _is_safe_permissions_map(perms: Any) -> bool:
+    if not isinstance(perms, dict):
+        return False
+    return all(isinstance(k, str) and v in SAFE_PERMISSION_VALUES for k, v in perms.items())
+
+
+def _is_safe_runner(job: dict[Any, Any]) -> bool:
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str):
+        if runs_on in APPROVED_HOSTED_RUNNERS:
+            return True
+        m = MATRIX_RUNNER_RE.fullmatch(runs_on)
+        if not m:
+            return False
+        matrix = (job.get("strategy") or {}).get("matrix") if isinstance(job.get("strategy"), dict) else None
+        if not isinstance(matrix, dict) or "include" in matrix:
+            return False
+        vals = matrix.get(m.group("key"))
+        if not isinstance(vals, list) or not vals:
+            return False
+        return all(isinstance(v, str) and v in APPROVED_HOSTED_RUNNERS for v in vals)
+    return False
+
+
+def _yaml_contains_secret_expression(node: Any) -> bool:
+    """Recursively inspect decoded YAML keys and scalar values for `${{ ... secrets ... }}`."""
+    if isinstance(node, str):
+        return any(SECRETS_TOKEN_RE.search(em.group("expr")) for em in EXPRESSION_RE.finditer(node))
+    if isinstance(node, dict):
+        return any(
+            _yaml_contains_secret_expression(k) or _yaml_contains_secret_expression(v)
+            for k, v in node.items()
+        )
+    if isinstance(node, list):
+        return any(_yaml_contains_secret_expression(item) for item in node)
+    return False
+
+
+def verify_workflow_is_readonly_safe(doc: dict[Any, Any], raw_text: str = "") -> list[str]:
+    """Enforce that an allowlisted workflow is strictly read-only, secret-free, and GitHub-hosted."""
+    del raw_text  # Inspect decoded YAML AST, not raw text (catches YAML escape sequences & ignores comments).
+    reasons: list[str] = []
+    if _yaml_contains_secret_expression(doc):
+        reasons.append("workflow_references_secrets")
+
+    triggers, trig_err = _extract_workflow_triggers(doc)
+    if trig_err or triggers is None:
+        reasons.append(trig_err or "workflow_invalid_triggers")
+    else:
+        disallowed = sorted(triggers - SAFE_WORKFLOW_TRIGGERS)
+        if disallowed:
+            reasons.append(f"workflow_privileged_triggers:{','.join(disallowed)}")
+
+    if "permissions" not in doc or not _is_safe_permissions_map(doc.get("permissions")):
+        reasons.append("workflow_top_permissions_not_readonly")
+
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        reasons.append("workflow_missing_jobs")
+        return reasons
+
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            reasons.append(f"workflow_invalid_job:{job_id}")
+            continue
+        if "uses" in job:
+            reasons.append(f"workflow_reusable_job_disallowed:{job_id}")
+        if "environment" in job:
+            reasons.append(f"workflow_environment_disallowed:{job_id}")
+        if "permissions" in job and not _is_safe_permissions_map(job.get("permissions")):
+            reasons.append(f"workflow_job_permissions_not_readonly:{job_id}")
+        if not _is_safe_runner(job):
+            reasons.append(f"workflow_unapproved_runner:{job_id}")
     return reasons
 
 
 def _normalize_actions_workflow(
     doc: dict[Any, Any], uses_out: list[tuple[str, str]]
 ) -> dict[Any, Any]:
-    """Normalize ONLY `jobs.<job_id>.uses` and `jobs.<job_id>.steps[*].uses`.
-
-    Leaves `env.uses`, `with.uses`, and all other mappings untouched so non-action
-    fields named `uses` can never satisfy the workflow SHA-only check.
-    """
+    """Normalize ONLY `jobs.<job_id>.uses` and `jobs.<job_id>.steps[*].uses`."""
     out: dict[Any, Any] = {}
     for top_k, top_v in doc.items():
         if top_k == "jobs" and isinstance(top_v, dict):
@@ -330,74 +1021,249 @@ def _normalize_actions_workflow(
     return out
 
 
-def verify_workflow_uses_only_change(old_text: str, new_text: str) -> tuple[bool, str]:
-    """Verify a workflow edit ONLY updates SHA-pinned `uses:` on the exact same action repos."""
+def verify_workflow_uses_only_change(
+    old_text: str, new_text: str
+) -> tuple[bool, str, list[WorkflowPinChange]]:
+    """Verify a workflow is read-only safe and ONLY updates SHA-pinned `uses:` on the same action repos."""
     try:
         old_doc = strict_yaml_load(old_text)
         new_doc = strict_yaml_load(new_text)
     except Exception as exc:
-        return False, f"invalid_workflow_yaml:{type(exc).__name__}"
+        return False, f"invalid_workflow_yaml:{type(exc).__name__}", []
 
     if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
-        return False, "workflow_not_mapping"
+        return False, "workflow_not_mapping", []
+
+    for label, doc, txt in (("old", old_doc, old_text), ("new", new_doc, new_text)):
+        safety_errs = verify_workflow_is_readonly_safe(doc, txt)
+        if safety_errs:
+            return False, f"{label}_{safety_errs[0]}", []
 
     old_uses: list[tuple[str, str]] = []
     new_uses: list[tuple[str, str]] = []
     old_norm = _normalize_actions_workflow(old_doc, old_uses)
     new_norm = _normalize_actions_workflow(new_doc, new_uses)
     if old_norm != new_norm or len(old_uses) != len(new_uses):
-        return False, "workflow_structure_changed"
+        return False, "workflow_structure_changed", []
 
-    changed_targets: dict[str, str] = {}
+    ast_changes: list[tuple[str, str, str, str, str]] = []  # (loc, action_ref, action_repo, old_sha, new_sha)
+    expected_pairs: collections.Counter[tuple[str, str]] = collections.Counter()
     for (old_u, old_loc), (new_u, new_loc) in zip(old_uses, new_uses):
         if old_loc != new_loc:
-            return False, "workflow_uses_location_changed"
+            return False, "workflow_uses_location_changed", []
         if old_u == new_u:
             continue
         m_old = EXTERNAL_ACTION_RE.fullmatch(old_u)
         m_new = EXTERNAL_ACTION_RE.fullmatch(new_u)
         if not m_old or not m_new:
-            return False, "workflow_unpinned_or_local_uses_changed"
+            return False, "workflow_unpinned_or_local_uses_changed", []
         if m_old.group("ref") != m_new.group("ref"):
-            return False, f"workflow_action_repo_changed:{m_old.group('ref')}->{m_new.group('ref')}"
-        changed_targets[old_u] = new_u
+            return False, f"workflow_action_repo_changed:{m_old.group('ref')}->{m_new.group('ref')}", []
+        action_ref = m_old.group("ref")
+        action_repo = "/".join(action_ref.split("/")[:2])
+        ast_changes.append((old_loc, action_ref, action_repo, m_old.group("sha"), m_new.group("sha")))
+        expected_pairs[(old_u, new_u)] += 1
 
-    if not changed_targets:
-        return False, "workflow_no_uses_sha_change"
+    if not ast_changes:
+        return False, "workflow_no_uses_sha_change", []
 
     old_lines = old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
     if len(old_lines) != len(new_lines):
-        return False, "workflow_line_count_changed"
+        return False, "workflow_line_count_changed", []
 
-    changed_line_count = 0
+    line_changes_by_pair: dict[tuple[str, str], list[tuple[str | None, str | None]]] = {}
+    actual_pairs: collections.Counter[tuple[str, str]] = collections.Counter()
     for old_line, new_line in zip(old_lines, new_lines):
         if old_line == new_line:
             continue
         old_body = old_line.rstrip("\r\n")
         new_body = new_line.rstrip("\r\n")
         if old_line[len(old_body) :] != new_line[len(new_body) :]:
-            return False, "workflow_line_ending_changed"
+            return False, "workflow_line_ending_changed", []
         mo = USES_LINE_RE.fullmatch(old_body)
         mn = USES_LINE_RE.fullmatch(new_body)
         if not mo or not mn:
-            return False, "workflow_non_uses_line_changed"
+            return False, "workflow_non_uses_line_changed", []
         if mo.group("prefix") != mn.group("prefix") or mo.group("quote") != mn.group("quote"):
-            return False, "workflow_uses_formatting_changed"
-        expected_new = changed_targets.get(mo.group("target"))
-        if expected_new != mn.group("target"):
-            return False, "workflow_uses_target_mismatch"
-        changed_line_count += 1
+            return False, "workflow_uses_formatting_changed", []
+        pair = (mo.group("target"), mn.group("target"))
+        actual_pairs[pair] += 1
+        old_tag_m = COMMENT_TAG_RE.search(mo.group("comment") or "")
+        new_tag_m = COMMENT_TAG_RE.search(mn.group("comment") or "")
+        line_changes_by_pair.setdefault(pair, []).append(
+            (old_tag_m.group("tag") if old_tag_m else None, new_tag_m.group("tag") if new_tag_m else None)
+        )
 
-    if changed_line_count == 0:
-        return False, "workflow_empty_change"
-    return True, "ok"
+    if actual_pairs != expected_pairs:
+        return False, "workflow_uses_target_mismatch", []
+
+    pin_changes: list[WorkflowPinChange] = []
+    consumed_idx: dict[tuple[str, str], int] = {}
+    for loc, action_ref, action_repo, old_sha, new_sha in ast_changes:
+        pair = (f"{action_ref}@{old_sha}", f"{action_ref}@{new_sha}")
+        idx = consumed_idx.get(pair, 0)
+        consumed_idx[pair] = idx + 1
+        old_tag, new_tag = line_changes_by_pair[pair][idx]
+        pin_changes.append(
+            WorkflowPinChange(
+                location=loc,
+                action_ref=action_ref,
+                action_repo=action_repo,
+                old_sha=old_sha,
+                new_sha=new_sha,
+                old_comment_tag=old_tag,
+                new_comment_tag=new_tag,
+            )
+        )
+    return True, "ok", pin_changes
+
+
+def _resolve_upstream_tag_commit(
+    client: GitHubClient, action_repo: str, tag: str
+) -> str | None:
+    """Resolve an upstream GitHub Action tag (lightweight or annotated) to its commit SHA."""
+    try:
+        ref = client.get_public_json(f"repos/{action_repo}/git/ref/tags/{quote(tag, safe='')}")
+    except GitHubApiError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    for _ in range(5):
+        if not isinstance(obj, dict):
+            return None
+        otype = obj.get("type")
+        osha = str(obj.get("sha", ""))
+        if otype == "commit":
+            return osha
+        if otype == "tag" and osha:
+            tag_obj = client.get_public_json(f"repos/{action_repo}/git/tags/{osha}")
+            obj = tag_obj.get("object") if isinstance(tag_obj, dict) else None
+            continue
+        return None
+    return None
+
+
+def verify_action_pin_changes(
+    client: GitHubClient,
+    pin_changes: list[WorkflowPinChange],
+    declared_deps: list[DependencyChange],
+    allowed_update_types: set[str],
+    disallow_zero_major: bool,
+    disallow_prerelease: bool,
+) -> tuple[list[str], set[str]]:
+    """Bind workflow pin changes to declared dependencies and verified upstream release tags."""
+    reasons: list[str] = []
+    matched_declared: set[str] = set()
+    declared_by_name: dict[str, list[DependencyChange]] = {}
+    for dep in declared_deps:
+        declared_by_name.setdefault(dep.name, []).append(dep)
+
+    tag_cache: dict[tuple[str, str], str | None] = {}
+
+    def _cached_resolve(action_repo: str, tag: str) -> str | None:
+        key = (action_repo, tag)
+        if key not in tag_cache:
+            tag_cache[key] = _resolve_upstream_tag_commit(client, action_repo, tag)
+        return tag_cache[key]
+
+    for ch in pin_changes:
+        decls = declared_by_name.get(ch.action_repo) or declared_by_name.get(ch.action_ref)
+        if not decls:
+            reasons.append(f"action_undeclared_change:{ch.action_ref}@{ch.location}")
+            continue
+        if len(decls) != 1:
+            reasons.append(f"action_ambiguous_declared_dependency:{ch.action_repo}")
+            continue
+        decl = decls[0]
+
+        # Verify comment tag (if present) agrees semantically with declared version.
+        decl_tuple = parse_version_tuple(decl.version, allow_v_prefix=True, allow_two_part=True)
+        if decl_tuple is None:
+            reasons.append(f"action_invalid_declared_version:{ch.action_repo}@{decl.version}")
+            continue
+        if ch.new_comment_tag is not None:
+            comment_tuple = parse_version_tuple(
+                ch.new_comment_tag, allow_v_prefix=True, allow_two_part=True
+            )
+            if comment_tuple != decl_tuple:
+                reasons.append(
+                    f"action_comment_tag_mismatch:{ch.action_repo}:declared={decl.version}:comment={ch.new_comment_tag}"
+                )
+                continue
+
+        # Verify new_sha matches ONLY the declared upstream release tag (never an arbitrary comment tag).
+        new_tag_candidates = [decl.version]
+        if not decl.version.startswith("v"):
+            new_tag_candidates.insert(0, f"v{decl.version}")
+
+        resolved_new_tag: str | None = None
+        for cand in new_tag_candidates:
+            try:
+                sha = _cached_resolve(ch.action_repo, cand)
+            except RateLimitError:
+                raise
+            except Exception as exc:
+                reasons.append(f"action_upstream_lookup_failed:{ch.action_repo}:{type(exc).__name__}")
+                resolved_new_tag = None
+                break
+            if sha == ch.new_sha:
+                resolved_new_tag = cand
+                break
+        if resolved_new_tag is None:
+            if not any(r.startswith(f"action_upstream_lookup_failed:{ch.action_repo}:") for r in reasons):
+                reasons.append(f"action_new_sha_unverified:{ch.action_repo}@{decl.version}")
+            continue
+
+        # Verify old_sha matches the old version tag and compute actual SemVer delta from verified tags.
+        if not ch.old_comment_tag:
+            reasons.append(f"action_old_tag_missing:{ch.action_repo}@{ch.location}")
+            continue
+        try:
+            old_tag_sha = _cached_resolve(ch.action_repo, ch.old_comment_tag)
+        except RateLimitError:
+            raise
+        except Exception as exc:
+            reasons.append(f"action_upstream_lookup_failed:{ch.action_repo}:{type(exc).__name__}")
+            continue
+        if old_tag_sha != ch.old_sha:
+            reasons.append(f"action_old_sha_unverified:{ch.action_repo}@{ch.old_comment_tag}")
+            continue
+
+        actual_type, delta_reasons = classify_version_delta(
+            ch.old_comment_tag,
+            resolved_new_tag,
+            disallow_zero_major=disallow_zero_major,
+            disallow_prerelease=disallow_prerelease,
+            ecosystem="github_actions",
+        )
+        for dr in delta_reasons:
+            reasons.append(f"action_{dr}:{ch.action_repo}:{ch.old_comment_tag}->{resolved_new_tag}")
+        if actual_type is None or actual_type not in allowed_update_types:
+            reasons.append(
+                f"action_disallowed_delta:{ch.action_repo}:{ch.old_comment_tag}->{resolved_new_tag}:{actual_type}"
+            )
+        elif actual_type != decl.update_type:
+            reasons.append(
+                f"action_update_type_mismatch:{ch.action_repo}:declared={decl.update_type}:actual={actual_type}"
+            )
+        else:
+            matched_declared.add(decl.name)
+
+    return reasons, matched_declared
 
 
 def build_clean_squash_message(
     pr_number: int, ecosystem: str, deps: list[DependencyChange]
 ) -> tuple[str, str]:
     """Generate a deterministic, trailer-free squash title and body compliant with main-policy."""
+    if not deps:
+        raise ValueError("Cannot build squash message without parsed dependencies")
+    for dep in deps:
+        for field in (dep.name, dep.version, dep.update_type):
+            if "\n" in field or "\r" in field:
+                raise ValueError("Dependency metadata field cannot contain newlines")
     if len(deps) == 1:
         dep = deps[0]
         title = f"Bump {dep.name} to {dep.version} (#{pr_number})"
@@ -424,44 +1290,281 @@ class EvaluationResult:
     reasons: tuple[str, ...]
     next_action: str
     failed_run_url: str | None = None
+    checked_base_sha: str | None = None
+    checked_merge_sha: str | None = None
+    head_ref: str = ""
+    verifier_workflow_id: int | None = None
+    verifier_run_id: int | None = None
+    verifier_run_attempt: int | None = None
+    commit_date: str | None = None
+    deps: tuple[DependencyChange, ...] = ()
+    existing_labels: tuple[str, ...] = ()
+    existing_assignees: tuple[str, ...] = ()
+    applied_action: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ApplyOutcome:
+    result: EvaluationResult
+    merge_consumed: bool = False
+    halt_repo: bool = False
+    error: str | None = None
 
 
 class GitHubClient(Protocol):
     def get_json(self, path: str, params: dict[str, str] | None = None) -> Any: ...
-    def paginate(self, path: str, max_pages: int = 5) -> list[Any]: ...
-    def get_blob_text(self, repo: str, ref: str, file_path: str) -> str: ...
+    def get_public_json(self, path: str) -> Any: ...
+    def paginate(self, path: str, max_pages: int = 20) -> list[Any]: ...
+    def paginate_envelope(self, path: str, key: str, max_pages: int = 20) -> list[Any]: ...
+    def get_tree_blob_text(self, repo: str, commit_sha: str, file_path: str) -> tuple[str, str, str]: ...
+    def request_json(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> Any: ...
+
+
+def _parse_http_response(raw: str) -> tuple[int | None, dict[str, str], str]:
+    """Parse `gh api -i` output into `(status_code, lowercased_headers, body)`."""
+    sep = "\r\n\r\n" if "\r\n\r\n" in raw else "\n\n"
+    if sep not in raw:
+        return None, {}, raw
+    header_block, body = raw.split(sep, 1)
+    # Handle possible 100 Continue / proxy header blocks.
+    while body.startswith("HTTP/"):
+        if sep not in body:
+            break
+        header_block, body = body.split(sep, 1)
+    lines = header_block.splitlines()
+    status: int | None = None
+    headers: dict[str, str] = {}
+    if lines:
+        parts = lines[0].split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            status = int(parts[1])
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
 
 
 class GhCliClient:
-    """Read-only GitHub API client backed by `gh api`."""
+    """GitHub REST API client backed by `gh api -i` with timeouts, pagination, and rate-limit handling."""
 
-    def get_json(self, path: str, params: dict[str, str] | None = None) -> Any:
-        cmd = ["gh", "api", "--method", "GET", path]
+    def __init__(
+        self,
+        *,
+        public_token: str | None = None,
+        timeout_s: int = 30,
+        max_get_retries: int = 3,
+        max_retry_sleep_s: int = 30,
+    ) -> None:
+        self._public_token = public_token if public_token is not None else os.environ.get("PUBLIC_GH_TOKEN")
+        self._timeout_s = timeout_s
+        self._max_get_retries = max_get_retries
+        self._max_retry_sleep_s = max_retry_sleep_s
+        self._tree_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    def _run_api(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+        use_public_token: bool = False,
+    ) -> tuple[int, dict[str, str], Any]:
+        cmd = ["gh", "api", "-i", "--method", method, path]
         if params:
             for k, v in params.items():
                 cmd.extend(["-f", f"{k}={v}"])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"gh api {path} failed ({proc.returncode}): {proc.stderr.strip()}")
-        return json.loads(proc.stdout)
+        stdin_data: str | None = None
+        if payload is not None:
+            cmd.extend(["--input", "-"])
+            stdin_data = json.dumps(payload)
 
-    def paginate(self, path: str, max_pages: int = 5) -> list[Any]:
+        env = os.environ.copy()
+        if use_public_token and self._public_token:
+            env["GH_TOKEN"] = self._public_token
+
+        attempts = self._max_get_retries if method == "GET" else 1
+        for attempt in range(1, attempts + 1):
+            proc = subprocess.run(
+                cmd,
+                input=stdin_data,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self._timeout_s,
+                env=env,
+            )
+            status, headers, body = _parse_http_response(proc.stdout)
+            retry_after = int(headers["retry-after"]) if headers.get("retry-after", "").isdigit() else None
+            rl_rem = (
+                int(headers["x-ratelimit-remaining"])
+                if headers.get("x-ratelimit-remaining", "").isdigit()
+                else None
+            )
+            rl_reset = (
+                int(headers["x-ratelimit-reset"])
+                if headers.get("x-ratelimit-reset", "").isdigit()
+                else None
+            )
+
+            parsed_body: Any = None
+            if body.strip():
+                try:
+                    parsed_body = json.loads(body)
+                except json.JSONDecodeError:
+                    parsed_body = None
+
+            if proc.returncode == 0 and (status is None or 200 <= status < 300):
+                return status or 200, headers, parsed_body
+
+            err_msg = proc.stderr.strip()
+            err_list: list[dict[str, Any]] = []
+            if isinstance(parsed_body, dict):
+                if isinstance(parsed_body.get("message"), str):
+                    err_msg = parsed_body["message"]
+                if isinstance(parsed_body.get("errors"), list):
+                    err_list = [e for e in parsed_body["errors"] if isinstance(e, dict)]
+
+            is_rate_limit = status == 429 or (
+                status == 403 and (rl_rem == 0 or retry_after is not None or "rate limit" in err_msg.lower())
+            )
+            is_transient_5xx = status in (500, 502, 503, 504)
+            if method == "GET" and (is_transient_5xx or is_rate_limit) and attempt < attempts:
+                delay: int | None = None
+                if is_transient_5xx:
+                    delay = min(2**attempt, self._max_retry_sleep_s)
+                elif retry_after is not None:
+                    delay = retry_after
+                elif rl_rem == 0 and rl_reset is not None:
+                    # Primary rate limit: GitHub requires waiting until X-RateLimit-Reset.
+                    delay = max(1, rl_reset - int(time.time()))
+                else:
+                    # Secondary rate limit without Retry-After: GitHub recommends >= 60s wait.
+                    delay = 60
+                if delay is not None and delay <= self._max_retry_sleep_s:
+                    time.sleep(delay)
+                    continue
+
+            err_cls = RateLimitError if is_rate_limit else GitHubApiError
+            raise err_cls(
+                method,
+                path,
+                status,
+                err_msg,
+                errors=err_list,
+                retry_after=retry_after,
+                rate_limit_remaining=rl_rem,
+                rate_limit_reset=rl_reset,
+            )
+        raise RuntimeError("Unreachable API retry termination")
+
+    def get_json(self, path: str, params: dict[str, str] | None = None) -> Any:
+        _, _, data = self._run_api("GET", path, params=params)
+        return data
+
+    def get_public_json(self, path: str) -> Any:
+        _, _, data = self._run_api("GET", path, use_public_token=True)
+        return data
+
+    def paginate(self, path: str, max_pages: int = 20) -> list[Any]:
         items: list[Any] = []
         sep = "&" if "?" in path else "?"
-        for page in range(1, max_pages + 1):
-            data = self.get_json(f"{path}{sep}per_page=100&page={page}")
+        next_url: str | None = f"{path}{sep}per_page=100&page=1"
+        pages = 0
+        while next_url is not None:
+            pages += 1
+            if pages > max_pages:
+                raise PaginationLimitError(f"Exceeded max_pages={max_pages} paginating {path}")
+            _, headers, data = self._run_api("GET", next_url)
             if not isinstance(data, list):
                 raise RuntimeError(f"Expected list response for {path}, got {type(data).__name__}")
             items.extend(data)
-            if len(data) < 100:
-                break
+            link = headers.get("link", "")
+            m = NEXT_LINK_RE.search(link)
+            next_url = m.group(1) if m else None
         return items
 
-    def get_blob_text(self, repo: str, ref: str, file_path: str) -> str:
-        data = self.get_json(f"repos/{repo}/contents/{file_path}?ref={ref}")
-        if not isinstance(data, dict) or data.get("encoding") != "base64":
-            raise RuntimeError(f"Unexpected content payload for {repo}:{file_path}@{ref}")
-        return base64.b64decode(data["content"]).decode("utf-8")
+    def paginate_envelope(self, path: str, key: str, max_pages: int = 20) -> list[Any]:
+        items: list[Any] = []
+        sep = "&" if "?" in path else "?"
+        next_url: str | None = f"{path}{sep}per_page=100&page=1"
+        pages = 0
+        reported_total: int | None = None
+        while next_url is not None:
+            pages += 1
+            if pages > max_pages:
+                raise PaginationLimitError(f"Exceeded max_pages={max_pages} paginating {path}[{key}]")
+            _, headers, data = self._run_api("GET", next_url)
+            if not isinstance(data, dict) or not isinstance(data.get(key), list):
+                raise RuntimeError(f"Expected object envelope with list {key!r} for {path}")
+            if type(data.get("total_count")) is int:
+                reported_total = int(data["total_count"])
+            items.extend(data[key])
+            link = headers.get("link", "")
+            m = NEXT_LINK_RE.search(link)
+            next_url = m.group(1) if m else None
+        if reported_total is not None and len(items) < reported_total:
+            raise PaginationLimitError(
+                f"Incomplete envelope for {path}[{key}]: received {len(items)} of total_count={reported_total}"
+            )
+        return items
+
+    def get_tree_blob_text(self, repo: str, commit_sha: str, file_path: str) -> tuple[str, str, str]:
+        """Walk Git trees directly (never following symlinks) and return `(mode, blob_sha, text)`."""
+        parts = [p for p in file_path.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            raise RuntimeError(f"Unsafe file path for Git tree lookup: {file_path!r}")
+        commit_obj = self.get_json(f"repos/{repo}/git/commits/{commit_sha}")
+        tree_sha = str((commit_obj.get("tree") or {}).get("sha", ""))
+        if not tree_sha:
+            raise RuntimeError(f"Commit {repo}@{commit_sha} missing tree SHA")
+
+        for idx, segment in enumerate(parts):
+            cache_key = (repo, tree_sha)
+            entries = self._tree_cache.get(cache_key)
+            if entries is None:
+                tree_resp = self.get_json(f"repos/{repo}/git/trees/{tree_sha}")
+                if not isinstance(tree_resp, dict) or tree_resp.get("truncated") is True:
+                    raise RuntimeError(f"Git tree {repo}@{tree_sha} truncated or invalid")
+                entries = [e for e in (tree_resp.get("tree") or []) if isinstance(e, dict)]
+                self._tree_cache[cache_key] = entries
+
+            match = next((e for e in entries if e.get("path") == segment), None)
+            if match is None:
+                raise RuntimeError(f"Path {file_path!r} not found in {repo}@{commit_sha}")
+            is_last = idx == len(parts) - 1
+            if not is_last:
+                if match.get("type") != "tree":
+                    raise RuntimeError(
+                        f"Non-directory segment {segment!r} ({match.get('type')}) in {repo}:{file_path}@{commit_sha}"
+                    )
+                tree_sha = str(match.get("sha", ""))
+                continue
+
+            entry_type = str(match.get("type", ""))
+            entry_mode = str(match.get("mode", ""))
+            blob_sha = str(match.get("sha", ""))
+            if entry_type != "blob" or entry_mode != "100644":
+                raise RuntimeError(
+                    f"Disallowed Git tree entry for {repo}:{file_path}@{commit_sha}: "
+                    f"type={entry_type!r} mode={entry_mode!r}"
+                )
+            blob_resp = self.get_json(f"repos/{repo}/git/blobs/{blob_sha}")
+            if not isinstance(blob_resp, dict) or blob_resp.get("encoding") != "base64":
+                raise RuntimeError(f"Unexpected Git blob payload for {repo}@{blob_sha}")
+            text = base64.b64decode(blob_resp["content"]).decode("utf-8")
+            return entry_mode, blob_sha, text
+
+        raise RuntimeError(f"Failed to resolve Git blob for {repo}:{file_path}@{commit_sha}")
+
+    def request_json(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> Any:
+        _, _, data = self._run_api(method, path, payload=payload)
+        return data
 
 
 def _match_ecosystem(
@@ -474,20 +1577,32 @@ def _match_ecosystem(
     return None, None
 
 
-def evaluate_pr(
-    client: GitHubClient,
+def _parse_iso_utc(raw: str | None) -> dt.datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _check_pr_invariants(
     policy: dict[str, Any],
     repo: str,
     pr: dict[str, Any],
     live_main_sha: str,
-    workflow_ids_by_path: dict[str, int],
-) -> EvaluationResult:
-    """Evaluate one PR against all provenance, file, metadata, and CI invariants."""
+) -> tuple[
+    list[str],
+    list[str],
+    str | None,
+    dict[str, Any] | None,
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    """Check core PR identity, branch, repo, SHA format, and human hold invariants."""
     repo_cfg = policy["repositories"][repo]
     default_branch = str(repo_cfg["default_branch"])
     sha_re = sha_regex_for_format(repo_cfg["object_format"])
-    pr_number = int(pr["number"])
-    pr_url = str(pr.get("html_url", ""))
     head = pr.get("head") or {}
     base = pr.get("base") or {}
     head_sha = str(head.get("sha", ""))
@@ -495,24 +1610,96 @@ def evaluate_pr(
     head_ref = str(head.get("ref", ""))
     base_ref = str(base.get("ref", ""))
     user = pr.get("user") or {}
+    raw_labels = tuple(sorted(str(lbl.get("name", "")) for lbl in pr.get("labels") or []))
+    raw_assignees = tuple(sorted(str(a.get("login", "")) for a in pr.get("assignees") or []))
 
-    # 1. Basic eligibility (same-repo, open, non-draft, main branch, dependabot[bot]).
-    ineligible_reasons: list[str] = []
+    ineligible: list[str] = []
     if pr.get("state") != "open":
-        ineligible_reasons.append("pr_not_open")
+        ineligible.append("pr_not_open")
     if pr.get("draft"):
-        ineligible_reasons.append("pr_is_draft")
+        ineligible.append("pr_is_draft")
     if base_ref != default_branch:
-        ineligible_reasons.append(f"wrong_base_branch:{base_ref}")
+        ineligible.append(f"wrong_base_branch:{base_ref}")
+    base_repo_name = (base.get("repo") or {}).get("full_name")
+    if base_repo_name is not None and base_repo_name != repo:
+        ineligible.append(f"mismatched_base_repo:{base_repo_name}")
     if (head.get("repo") or {}).get("full_name") != repo:
-        ineligible_reasons.append("fork_or_mismatched_head_repo")
+        ineligible.append("fork_or_mismatched_head_repo")
     if user.get("id") != policy["dependabot_bot_id"] or user.get("login") != policy["dependabot_login"]:
-        ineligible_reasons.append(f"non_dependabot_author:{user.get('login')}")
+        ineligible.append(f"non_dependabot_author:{user.get('login')}")
     eco_name, eco_cfg = _match_ecosystem(head_ref, repo_cfg["ecosystems"])
     if eco_cfg is None:
-        ineligible_reasons.append(f"unconfigured_branch_prefix:{head_ref}")
+        ineligible.append(f"unconfigured_branch_prefix:{head_ref}")
     if not sha_re.fullmatch(head_sha) or not sha_re.fullmatch(live_main_sha) or not sha_re.fullmatch(base_sha):
-        ineligible_reasons.append("invalid_commit_sha_format")
+        ineligible.append("invalid_commit_sha_format")
+
+    review_holds: list[str] = []
+    lower_labels = {lbl.casefold() for lbl in raw_labels}
+    hold_labels = sorted(lower_labels & HUMAN_HOLD_LABELS)
+    if hold_labels:
+        review_holds.append(f"human_hold_label:{','.join(hold_labels)}")
+
+    return ineligible, review_holds, eco_name, eco_cfg, raw_labels, raw_assignees
+
+
+def _select_latest_verifier_run(
+    runs: list[dict[str, Any]],
+    repo: str,
+    head_ref: str,
+    head_sha: str,
+    pr_number: int,
+) -> dict[str, Any] | None:
+    matching: list[dict[str, Any]] = []
+    for r in runs:
+        if (
+            (r.get("head_repository") or {}).get("full_name") != repo
+            or r.get("head_branch") != head_ref
+            or r.get("head_sha") != head_sha
+            or r.get("event") != "pull_request"
+        ):
+            continue
+        prs = r.get("pull_requests")
+        if isinstance(prs, list) and prs:
+            pr_nums = {int(p["number"]) for p in prs if isinstance(p, dict) and "number" in p}
+            if pr_number not in pr_nums:
+                continue
+        matching.append(r)
+    matching.sort(key=lambda r: (int(r.get("run_number", 0)), int(r.get("id", 0))), reverse=True)
+    return matching[0] if matching else None
+
+
+def evaluate_pr(
+    client: GitHubClient,
+    policy: dict[str, Any],
+    repo: str,
+    pr: dict[str, Any],
+    live_main_sha: str,
+    workflow_ids_by_path: dict[str, int],
+    *,
+    now_utc: dt.datetime | None = None,
+    mergeable_retry_delay_s: float = 2.0,
+) -> EvaluationResult:
+    """Evaluate one PR against all provenance, file/blob, metadata, and CI invariants."""
+    repo_cfg = policy["repositories"][repo]
+    default_branch = str(repo_cfg["default_branch"])
+    object_format = str(repo_cfg["object_format"])
+    pr_number = int(pr["number"])
+    pr_url = str(pr.get("html_url", ""))
+    head = pr.get("head") or {}
+    base = pr.get("base") or {}
+    head_sha = str(head.get("sha", ""))
+    base_sha = str(base.get("sha", ""))
+    head_ref = str(head.get("ref", ""))
+
+    # 1. Core PR invariants (same-repo, open, non-draft, main branch, dependabot[bot]).
+    (
+        ineligible_reasons,
+        hold_reasons,
+        eco_name,
+        eco_cfg,
+        raw_labels,
+        raw_assignees,
+    ) = _check_pr_invariants(policy, repo, pr, live_main_sha)
 
     if ineligible_reasons:
         return EvaluationResult(
@@ -524,29 +1711,75 @@ def evaluate_pr(
             decision=Decision.INELIGIBLE,
             reasons=tuple(ineligible_reasons),
             next_action="No privileged PR mutation",
+            existing_labels=raw_labels,
+            existing_assignees=raw_assignees,
         )
 
     assert eco_name is not None and eco_cfg is not None
     unknown_reasons: list[str] = []
     blocked_reasons: list[str] = []
-    review_reasons: list[str] = []
+    review_reasons: list[str] = list(hold_reasons)
     waiting_reasons: list[str] = []
     stale_reasons: list[str] = []
     failed_run_url: str | None = None
     sensitive_res = [re.compile(p) for p in policy["manual_review_package_patterns"]]
-    declared_dep_names: set[str] = set()
+    allowed_types = set(policy["allowed_update_types"])
+    disallow_zero_major = bool(policy["disallow_zero_major"])
+    disallow_prerelease = bool(policy["disallow_prerelease"])
+    parsed_deps: list[DependencyChange] = []
+    commit_date: str | None = None
+    commit_parent_sha: str | None = None
 
-    # Check whether the PR's reported base matches the live default branch.
     if base_sha != live_main_sha:
         stale_reasons.append(f"pr_base_behind_main:{base_sha[:12]}!={live_main_sha[:12]}")
 
-    # 2. Case-insensitive human hold labels & mergeability (checked independently of CI!).
-    labels = {str(lbl.get("name", "")).casefold() for lbl in pr.get("labels") or []}
-    hold_labels = sorted(labels & HUMAN_HOLD_LABELS)
-    if hold_labels:
-        review_reasons.append(f"human_hold_label:{','.join(hold_labels)}")
-
+    # 2. Mergeability with bounded retry for GitHub's asynchronous mergeable=null computation.
     mergeable = pr.get("mergeable")
+    if mergeable is None:
+        for _ in range(2):
+            if mergeable_retry_delay_s > 0:
+                time.sleep(mergeable_retry_delay_s)
+            refreshed = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+            if isinstance(refreshed, dict):
+                pr = refreshed
+                # Re-validate PR invariants after refresh so newly added holds/retargeting/head changes are caught!
+                (
+                    ref_ineligible,
+                    ref_holds,
+                    ref_eco,
+                    ref_eco_cfg,
+                    raw_labels,
+                    raw_assignees,
+                ) = _check_pr_invariants(policy, repo, pr, live_main_sha)
+                head = pr.get("head") or {}
+                base = pr.get("base") or {}
+                head_sha = str(head.get("sha", ""))
+                base_sha = str(base.get("sha", ""))
+                head_ref = str(head.get("ref", ""))
+                if ref_ineligible:
+                    return EvaluationResult(
+                        repo=repo,
+                        pr_number=pr_number,
+                        pr_url=pr_url,
+                        ecosystem=ref_eco,
+                        head_sha=head_sha,
+                        decision=Decision.INELIGIBLE,
+                        reasons=tuple(ref_ineligible),
+                        next_action="No privileged PR mutation",
+                        existing_labels=raw_labels,
+                        existing_assignees=raw_assignees,
+                    )
+                assert ref_eco is not None and ref_eco_cfg is not None
+                eco_name, eco_cfg = ref_eco, ref_eco_cfg
+                for hr in ref_holds:
+                    if hr not in review_reasons:
+                        review_reasons.append(hr)
+                stale_reasons = []
+                if base_sha != live_main_sha:
+                    stale_reasons.append(f"pr_base_behind_main:{base_sha[:12]}!={live_main_sha[:12]}")
+                mergeable = pr.get("mergeable")
+                if mergeable is not None:
+                    break
     if mergeable is None:
         unknown_reasons.append("mergeable_state_unknown")
     elif mergeable is False:
@@ -574,34 +1807,48 @@ def evaluate_pr(
             parents = c.get("parents") or []
             if len(parents) != 1:
                 review_reasons.append(f"commit_{idx}_not_single_parent")
+            elif idx == 0:
+                commit_parent_sha = str(parents[0].get("sha", "")) or None
         if commits[-1].get("sha") != head_sha:
             unknown_reasons.append("commit_chain_head_mismatch")
+        last_committer = (commits[-1].get("commit") or {}).get("committer") or {}
+        if isinstance(last_committer.get("date"), str):
+            commit_date = last_committer["date"]
 
-        # Parse Dependabot metadata from the bot commit message.
         first_msg = str((commits[0].get("commit") or {}).get("message", ""))
         deps, meta_err = parse_dependabot_metadata(first_msg)
         if meta_err or deps is None:
             review_reasons.append(meta_err or "missing_dependabot_metadata")
         else:
-            allowed_types = set(policy["allowed_update_types"])
+            parsed_deps = deps
             for dep in deps:
-                declared_dep_names.add(dep.name)
                 if dep.update_type == "version-update:semver-major":
                     review_reasons.append(f"major_update:{dep.name}@{dep.version}")
                 elif dep.update_type not in allowed_types:
                     review_reasons.append(f"update_type_not_allowed:{dep.name}:{dep.update_type}")
                 for v_reason in classify_version(
                     dep.version,
-                    disallow_zero_major=bool(policy.get("disallow_zero_major", True)),
-                    disallow_prerelease=bool(policy.get("disallow_prerelease", True)),
+                    disallow_zero_major=disallow_zero_major,
+                    disallow_prerelease=disallow_prerelease,
+                    ecosystem=eco_name,
                 ):
                     review_reasons.append(f"{v_reason}:{dep.name}@{dep.version}")
                 if any(rx.search(dep.name) for rx in sensitive_res):
                     review_reasons.append(f"sensitive_package:{dep.name}")
 
-    # 4. File allowlist + lockfile/workflow blob inspection.
+    # 4. File allowlist + Git tree/blob delta verification against the PR's actual parent commit.
+    # Also require commit_parent_sha == live_main_sha before ELIGIBLE so concurrent changes on main
+    # (e.g. a workflow gaining write permissions) are never silently bypassed!
+    if commit_parent_sha and commit_parent_sha != live_main_sha:
+        stale_reasons.append(
+            f"pr_commit_parent_behind_main:{commit_parent_sha[:12]}!={live_main_sha[:12]}"
+        )
+    compare_base_sha = commit_parent_sha or base_sha
     expected_files = int(pr.get("changed_files", -1))
     files = client.paginate(f"repos/{repo}/pulls/{pr_number}/files")
+    matched_declared_deps: set[str] = set()
+    inspected_ecosystems_blob = False
+
     if expected_files <= 0 or len(files) != expected_files:
         unknown_reasons.append(f"file_count_mismatch:{len(files)}!={expected_files}")
     else:
@@ -621,57 +1868,129 @@ def evaluate_pr(
             if int(f.get("changes", 0)) <= 0:
                 review_reasons.append(f"mode_only_or_empty_change:{fname}")
                 continue
+
             if eco_name == "github_actions":
                 excluded = set(eco_cfg.get("excluded_workflow_files") or [])
                 allowed_wf = set(eco_cfg.get("allowed_workflow_files") or [])
                 if fname in excluded or fname not in allowed_wf:
                     review_reasons.append(f"workflow_file_requires_review:{fname}")
                 else:
-                    old_blob = client.get_blob_text(repo, base_sha, fname)
-                    new_blob = client.get_blob_text(repo, head_sha, fname)
-                    ok, wf_reason = verify_workflow_uses_only_change(old_blob, new_blob)
+                    try:
+                        old_mode, _, old_blob = client.get_tree_blob_text(repo, compare_base_sha, fname)
+                        new_mode, new_bsha, new_blob = client.get_tree_blob_text(repo, head_sha, fname)
+                    except RateLimitError:
+                        raise
+                    except Exception as exc:
+                        review_reasons.append(f"blob_verification_failed:{fname}:{type(exc).__name__}")
+                        continue
+                    if old_mode != "100644" or new_mode != "100644":
+                        review_reasons.append(f"disallowed_git_mode:{fname}:{old_mode}->{new_mode}")
+                        continue
+                    if f.get("sha") and str(f.get("sha")) != new_bsha:
+                        review_reasons.append(f"blob_sha_mismatch:{fname}")
+                        continue
+                    inspected_ecosystems_blob = True
+                    ok, wf_reason, pin_changes = verify_workflow_uses_only_change(old_blob, new_blob)
                     if not ok:
                         review_reasons.append(f"workflow_diff_rejected:{fname}:{wf_reason}")
+                    else:
+                        pin_reasons, matched = verify_action_pin_changes(
+                            client,
+                            pin_changes,
+                            parsed_deps,
+                            allowed_types,
+                            disallow_zero_major,
+                            disallow_prerelease,
+                        )
+                        matched_declared_deps.update(matched)
+                        for pr_r in pin_reasons:
+                            review_reasons.append(f"{fname}:{pr_r}")
             else:
                 patterns = [re.compile(p) for p in eco_cfg.get("allowed_file_patterns") or []]
                 if not any(rx.fullmatch(fname) for rx in patterns):
                     review_reasons.append(f"file_outside_allowlist:{fname}")
-                elif eco_name == "cargo" and fname.endswith("Cargo.lock"):
-                    old_blob = client.get_blob_text(repo, base_sha, fname)
-                    new_blob = client.get_blob_text(repo, head_sha, fname)
-                    for lock_reason in inspect_cargo_lock_delta(
-                        old_blob, new_blob, declared_dep_names, sensitive_res
-                    ):
-                        review_reasons.append(f"{fname}:{lock_reason}")
+                else:
+                    try:
+                        old_mode, _, old_blob = client.get_tree_blob_text(repo, compare_base_sha, fname)
+                        new_mode, new_bsha, new_blob = client.get_tree_blob_text(repo, head_sha, fname)
+                    except RateLimitError:
+                        raise
+                    except Exception as exc:
+                        review_reasons.append(f"blob_verification_failed:{fname}:{type(exc).__name__}")
+                        continue
+                    if old_mode != "100644" or new_mode != "100644":
+                        review_reasons.append(f"disallowed_git_mode:{fname}:{old_mode}->{new_mode}")
+                        continue
+                    if f.get("sha") and str(f.get("sha")) != new_bsha:
+                        review_reasons.append(f"blob_sha_mismatch:{fname}")
+                        continue
+                    if eco_name == "cargo" and fname.endswith("Cargo.lock"):
+                        inspected_ecosystems_blob = True
+                        lock_reasons, matched = inspect_cargo_lock_delta(
+                            old_blob,
+                            new_blob,
+                            parsed_deps,
+                            sensitive_res,
+                            allowed_types,
+                            disallow_zero_major,
+                            disallow_prerelease,
+                        )
+                        matched_declared_deps.update(matched)
+                        for lock_reason in lock_reasons:
+                            review_reasons.append(f"{fname}:{lock_reason}")
+                    elif eco_name == "gradle" and fname == "gradle/libs.versions.toml":
+                        inspected_ecosystems_blob = True
+                        grad_reasons, matched = inspect_gradle_catalog_delta(
+                            old_blob,
+                            new_blob,
+                            parsed_deps,
+                            sensitive_res,
+                            allowed_types,
+                            disallow_zero_major,
+                            disallow_prerelease,
+                        )
+                        matched_declared_deps.update(matched)
+                        for grad_reason in grad_reasons:
+                            review_reasons.append(f"{fname}:{grad_reason}")
+                    else:
+                        review_reasons.append(f"unverified_ecosystem_file:{eco_name}:{fname}")
 
-    # 5. Independent CI verification check (always evaluated so failures are never masked!).
+        if inspected_ecosystems_blob and parsed_deps:
+            unmatched = sorted({d.name for d in parsed_deps} - matched_declared_deps)
+            if unmatched and not any(
+                "version_mismatch" in r
+                or "disallowed_delta" in r
+                or "update_type_mismatch" in r
+                or "unverified" in r
+                for r in review_reasons
+            ):
+                review_reasons.append(f"declared_dependencies_unmatched_in_diff:{','.join(unmatched[:5])}")
+
+    # 5. Independent CI verification check (always evaluated so failures are never masked).
     wf_path = str(eco_cfg["verifier_workflow_path"])
     wf_id = workflow_ids_by_path.get(wf_path)
     checked_base_sha: str | None = None
+    checked_merge_sha: str | None = None
+    latest_run_id: int | None = None
+    latest_run_attempt: int | None = None
     if wf_id is None:
         blocked_reasons.append(f"verifier_workflow_missing:{wf_path}")
     else:
-        runs_resp = client.get_json(
-            f"repos/{repo}/actions/workflows/{wf_id}/runs?event=pull_request&head_sha={head_sha}&per_page=20"
+        runs = client.paginate_envelope(
+            f"repos/{repo}/actions/workflows/{wf_id}/runs?event=pull_request&head_sha={head_sha}",
+            "workflow_runs",
         )
-        all_runs = [
-            r
-            for r in (runs_resp.get("workflow_runs") or [])
-            if (r.get("head_repository") or {}).get("full_name") == repo
-            and r.get("head_branch") == head_ref
-            and r.get("head_sha") == head_sha
-            and r.get("event") == "pull_request"
-        ]
-        all_runs.sort(key=lambda r: (int(r.get("run_number", 0)), int(r.get("id", 0))), reverse=True)
-        if not all_runs:
+        latest = _select_latest_verifier_run(runs, repo, head_ref, head_sha, pr_number)
+        if latest is None:
             if mergeable is not False:
                 waiting_reasons.append("verifier_run_not_started")
         else:
-            latest = all_runs[0]
             status = str(latest.get("status", ""))
             conclusion = str(latest.get("conclusion") or "")
             run_id = int(latest["id"])
             run_attempt = int(latest.get("run_attempt", 1))
+            latest_run_id = run_id
+            latest_run_attempt = run_attempt
             run_url = str(latest.get("html_url", ""))
             if status != "completed":
                 waiting_reasons.append(f"verifier_run_pending:{status}")
@@ -679,81 +1998,148 @@ def evaluate_pr(
                 blocked_reasons.append(f"verifier_run_{conclusion}")
                 failed_run_url = run_url
             else:
-                jobs_resp = client.get_json(
-                    f"repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100"
+                jobs = client.paginate_envelope(
+                    f"repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs",
+                    "jobs",
                 )
-                jobs = jobs_resp.get("jobs") or []
                 required_jobs = set(eco_cfg["required_jobs"])
-                step_re = re.compile(eco_cfg["step_sha_pattern"])
-                matched_jobs: set[str] = set()
-                checked_merge_shas: set[str] = set()
+                step_re = compile_step_sha_pattern(str(eco_cfg["step_sha_pattern"]), object_format)
+                job_shas: dict[str, set[str]] = {}
+                job_counts: collections.Counter[str] = collections.Counter()
                 for job in jobs:
                     jname = str(job.get("name", ""))
                     if jname not in required_jobs:
                         continue
+                    job_counts[jname] += 1
                     if job.get("conclusion") != "success":
                         blocked_reasons.append(f"required_job_not_success:{jname}:{job.get('conclusion')}")
                         failed_run_url = run_url
                         continue
-                    matched_jobs.add(jname)
+                    shas_for_job: set[str] = set()
                     for step in job.get("steps") or []:
                         if step.get("conclusion") != "success":
                             continue
                         sm = step_re.fullmatch(str(step.get("name", "")))
                         if sm:
-                            checked_merge_shas.add(sm.group("sha"))
-                missing_jobs = sorted(required_jobs - matched_jobs)
-                if missing_jobs:
-                    blocked_reasons.append(f"missing_required_jobs:{','.join(missing_jobs)}")
-                elif len(checked_merge_shas) != 1:
-                    blocked_reasons.append(f"ambiguous_or_missing_checked_sha:{len(checked_merge_shas)}")
-                else:
-                    checked_merge_sha = next(iter(checked_merge_shas))
-                    merge_commit = client.get_json(f"repos/{repo}/git/commits/{checked_merge_sha}")
-                    parents = [str(p.get("sha", "")) for p in merge_commit.get("parents") or []]
-                    if len(parents) != 2 or parents[1] != head_sha:
-                        blocked_reasons.append("checked_merge_parents_invalid")
-                    else:
-                        checked_base_sha = parents[0]
-                        if checked_base_sha != live_main_sha:
-                            stale_reasons.append(
-                                f"stale_base:{checked_base_sha[:12]}!={live_main_sha[:12]}"
-                            )
+                            shas_for_job.add(sm.group("sha"))
+                    job_shas[jname] = shas_for_job
 
-    # 6. Pre-Eligible freshness confirmation: re-read PR and live default branch!
+                missing_jobs = sorted(required_jobs - set(job_shas.keys()))
+                dup_jobs = sorted(j for j, cnt in job_counts.items() if cnt > 1)
+                if dup_jobs:
+                    blocked_reasons.append(f"duplicate_required_jobs:{','.join(dup_jobs)}")
+                elif missing_jobs:
+                    blocked_reasons.append(f"missing_required_jobs:{','.join(missing_jobs)}")
+                else:
+                    bad_step_jobs = [j for j in sorted(required_jobs) if len(job_shas[j]) != 1]
+                    all_job_shas = {next(iter(job_shas[j])) for j in required_jobs if len(job_shas[j]) == 1}
+                    if bad_step_jobs:
+                        blocked_reasons.append(f"ambiguous_or_missing_job_step_sha:{','.join(bad_step_jobs)}")
+                    elif len(all_job_shas) != 1:
+                        blocked_reasons.append(f"divergent_checked_sha_across_jobs:{len(all_job_shas)}")
+                    else:
+                        checked_merge_sha = next(iter(all_job_shas))
+                        pr_merge_commit_sha = pr.get("merge_commit_sha")
+                        if not pr_merge_commit_sha:
+                            unknown_reasons.append("pr_merge_commit_sha_missing")
+                        elif str(pr_merge_commit_sha) != checked_merge_sha:
+                            stale_reasons.append("checked_merge_sha_differs_from_pr_merge_commit")
+                        merge_commit = client.get_json(f"repos/{repo}/git/commits/{checked_merge_sha}")
+                        parents = [str(p.get("sha", "")) for p in merge_commit.get("parents") or []]
+                        if len(parents) != 2 or parents[1] != head_sha:
+                            blocked_reasons.append("checked_merge_parents_invalid")
+                        else:
+                            checked_base_sha = parents[0]
+                            if checked_base_sha != live_main_sha:
+                                stale_reasons.append(
+                                    f"stale_base:{checked_base_sha[:12]}!={live_main_sha[:12]}"
+                                )
+
+    # 6. Pre-Eligible freshness confirmation: re-read default branch, full PR invariants, and runs.
     if not (blocked_reasons or unknown_reasons or review_reasons or waiting_reasons or stale_reasons):
         fresh_ref = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
         fresh_main_sha = str((fresh_ref.get("object") or {}).get("sha", ""))
         fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+        (
+            fresh_ineligible,
+            fresh_holds,
+            fresh_eco,
+            _,
+            raw_labels,
+            raw_assignees,
+        ) = _check_pr_invariants(policy, repo, fresh_pr, fresh_main_sha)
         fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
         fresh_base_sha = str((fresh_pr.get("base") or {}).get("sha", ""))
-        if fresh_head_sha != head_sha:
+        fresh_merge_sha = str(fresh_pr.get("merge_commit_sha") or "")
+
+        if fresh_ineligible:
+            return EvaluationResult(
+                repo=repo,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                ecosystem=fresh_eco,
+                head_sha=fresh_head_sha or head_sha,
+                decision=Decision.INELIGIBLE,
+                reasons=tuple(fresh_ineligible),
+                next_action="No privileged PR mutation",
+                existing_labels=raw_labels,
+                existing_assignees=raw_assignees,
+            )
+        if fresh_holds:
+            review_reasons.extend(fresh_holds)
+        elif fresh_head_sha != head_sha:
             unknown_reasons.append("pr_head_changed_during_evaluation")
         elif fresh_main_sha != live_main_sha or fresh_base_sha != fresh_main_sha or checked_base_sha != fresh_main_sha:
             stale_reasons.append("main_advanced_during_evaluation")
-        elif fresh_pr.get("state") != "open" or fresh_pr.get("draft") or fresh_pr.get("mergeable") is not True:
+        elif fresh_pr.get("mergeable") is not True:
             unknown_reasons.append("pr_state_changed_during_evaluation")
+        elif checked_merge_sha and fresh_merge_sha != checked_merge_sha:
+            stale_reasons.append("pr_merge_commit_changed_during_evaluation")
+        elif wf_id is not None:
+            fresh_runs = client.paginate_envelope(
+                f"repos/{repo}/actions/workflows/{wf_id}/runs?event=pull_request&head_sha={head_sha}",
+                "workflow_runs",
+            )
+            fresh_latest = _select_latest_verifier_run(fresh_runs, repo, head_ref, head_sha, pr_number)
+            if (
+                fresh_latest is None
+                or int(fresh_latest["id"]) != latest_run_id
+                or int(fresh_latest.get("run_attempt", 1)) != latest_run_attempt
+                or fresh_latest.get("status") != "completed"
+                or fresh_latest.get("conclusion") != "success"
+            ):
+                waiting_reasons.append("verifier_rerun_changed_during_evaluation")
 
-    # 7. Combine ALL observations: definite Blocked (CI failure/conflict) outranks Unknown (`mergeable: null`)!
+    # 7. Persistent age escalation for stuck Unknown/Waiting PRs (including Unknown with review reasons).
+    if not blocked_reasons and (unknown_reasons or (waiting_reasons and not review_reasons)):
+        persistent_hours = int(policy.get("persistent_unknown_hours", 24))
+        now = now_utc or dt.datetime.now(dt.timezone.utc)
+        ref_time = _parse_iso_utc(pr.get("updated_at")) or _parse_iso_utc(commit_date)
+        if ref_time is not None:
+            age_hours = (now - ref_time).total_seconds() / 3600.0
+            if age_hours >= persistent_hours:
+                blocked_reasons.append(f"persistent_pending_state:{int(age_hours)}h")
+
+    # 8. Combine ALL observations: definite Blocked outranks Unknown (`mergeable: null`).
     all_reasons = tuple(blocked_reasons + unknown_reasons + review_reasons + waiting_reasons + stale_reasons)
     if blocked_reasons:
         decision = Decision.BLOCKED
-        next_action = "Report failure/conflict promptly with failing run link"
+        next_action = "Alert maintainer with failing run / conflict details"
     elif unknown_reasons:
         decision = Decision.UNKNOWN
         next_action = "Retry bounded snapshot read; alert if persistent"
     elif review_reasons:
         decision = Decision.REVIEW
-        next_action = "Hold for maintainer review; keep reporting CI failures"
+        next_action = "Hold for maintainer review with reason list"
     elif waiting_reasons:
         decision = Decision.WAITING
-        next_action = "Recheck on next scheduled sweep"
+        next_action = "Wait for verification run to complete"
     elif stale_reasons:
         decision = Decision.STALE
-        next_action = "Base moved since verification; needs fresh rebase & CI"
+        next_action = "Request Dependabot rebase onto current main"
     else:
         decision = Decision.ELIGIBLE
-        next_action = "Eligible (dry-run mode: no write performed)"
+        next_action = "Squash merge with clean trailer-free message"
 
     return EvaluationResult(
         repo=repo,
@@ -765,29 +2151,527 @@ def evaluate_pr(
         reasons=all_reasons,
         next_action=next_action,
         failed_run_url=failed_run_url,
+        checked_base_sha=checked_base_sha,
+        checked_merge_sha=checked_merge_sha,
+        head_ref=head_ref,
+        verifier_workflow_id=wf_id,
+        verifier_run_id=latest_run_id,
+        verifier_run_attempt=latest_run_attempt,
+        commit_date=commit_date,
+        deps=tuple(parsed_deps),
+        existing_labels=raw_labels,
+        existing_assignees=raw_assignees,
     )
 
 
+def _ensure_label(client: GitHubClient, repo: str, label: str, ensured: set[tuple[str, str]]) -> None:
+    if (repo, label) in ensured:
+        return
+    color, desc = LABEL_SPECS[label]
+    try:
+        client.request_json(
+            "POST",
+            f"repos/{repo}/labels",
+            {"name": label, "color": color, "description": desc},
+        )
+    except GitHubApiError as exc:
+        if not (exc.status == 422 and exc.has_error_code("already_exists")):
+            raise
+    ensured.add((repo, label))
+
+
+def _sync_bot_labels(
+    client: GitHubClient,
+    repo: str,
+    pr_number: int,
+    existing: tuple[str, ...],
+    desired: set[str],
+    ensured: set[tuple[str, str]],
+) -> None:
+    existing_set = set(existing)
+    to_add = sorted(desired - existing_set)
+    to_remove = sorted((existing_set & MANAGED_BOT_LABELS) - desired)
+    for lbl in to_add:
+        _ensure_label(client, repo, lbl, ensured)
+    if to_add:
+        client.request_json("POST", f"repos/{repo}/issues/{pr_number}/labels", {"labels": to_add})
+    for lbl in to_remove:
+        try:
+            client.request_json(
+                "DELETE", f"repos/{repo}/issues/{pr_number}/labels/{quote(lbl, safe='')}"
+            )
+        except GitHubApiError as exc:
+            if exc.status != 404:
+                raise
+
+
+def _app_comments(
+    client: GitHubClient, repo: str, pr_number: int, app_bot_login: str
+) -> list[dict[str, Any]]:
+    comments = client.paginate(f"repos/{repo}/issues/{pr_number}/comments")
+    return [c for c in comments if (c.get("user") or {}).get("login") == app_bot_login]
+
+
+def _canonical_alert_reason(reason: str) -> str:
+    """Normalize volatile per-sweep diagnostics (like moving base SHAs) for alert deduplication."""
+    for prefix in (
+        "pr_base_behind_main:",
+        "pr_commit_parent_behind_main:",
+        "stale_base:",
+        "persistent_pending_state:",
+    ):
+        if reason.startswith(prefix):
+            return prefix[:-1]
+    return reason
+
+
+def _status_marker(head_sha: str, decision: Decision, reasons: tuple[str, ...]) -> str:
+    canonical = sorted({_canonical_alert_reason(r) for r in reasons})
+    payload = json.dumps(
+        {"decision": decision.value, "reasons": canonical},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+    return f"<!-- refineid-automerge-status:head={head_sha}:decision={decision.value}:reasons={digest} -->"
+
+
+def _parse_rebase_tracking(
+    bot_comments: list[dict[str, Any]],
+) -> tuple[int | None, list[dict[str, str]]]:
+    """Return `(comment_id, requests)` from the App's rebase-tracking comment if present."""
+    for c in reversed(bot_comments):
+        body = str(c.get("body", ""))
+        m = REBASE_STATE_RE.search(body)
+        if not m:
+            continue
+        try:
+            data = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("requests"), list):
+            reqs = [
+                {"head": str(r["head"]), "at": str(r["at"])}
+                for r in data["requests"]
+                if isinstance(r, dict) and isinstance(r.get("head"), str) and isinstance(r.get("at"), str)
+            ]
+            return int(c["id"]), reqs
+    return None, []
+
+
+def _upsert_rebase_tracking(
+    client: GitHubClient,
+    repo: str,
+    pr_number: int,
+    comment_id: int | None,
+    requests: list[dict[str, str]],
+) -> None:
+    payload_json = json.dumps({"requests": requests}, separators=(",", ":"), sort_keys=True)
+    body = (
+        f"Dependabot rebase tracking: {len(requests)} request(s) issued.\n\n"
+        f"{REBASE_STATE_PREFIX}{payload_json} -->"
+    )
+    if comment_id is not None:
+        client.request_json("PATCH", f"repos/{repo}/issues/comments/{comment_id}", {"body": body})
+    else:
+        client.request_json("POST", f"repos/{repo}/issues/{pr_number}/comments", {"body": body})
+
+
+def apply_decision(
+    client: GitHubClient,
+    policy: dict[str, Any],
+    result: EvaluationResult,
+    merges_in_repo: int,
+    ensured_labels: set[tuple[str, str]],
+    *,
+    now_utc: dt.datetime | None = None,
+) -> ApplyOutcome:
+    """Execute the single authorized write action for `result`, returning an explicit `ApplyOutcome`."""
+    if result.pr_number is None or result.decision in (Decision.INELIGIBLE, Decision.UNKNOWN):
+        return ApplyOutcome(result=result)
+
+    repo = result.repo
+    repo_cfg = policy["repositories"][repo]
+    pr_number = result.pr_number
+    maintainer = str(policy["maintainer"])
+    app_bot_login = str(policy["app_bot_login"])
+    allow_triage = bool(repo_cfg["allow_triage"])
+    allow_automerge = bool(repo_cfg["allow_automerge"])
+    max_merges = int(policy["max_merges_per_repo_per_sweep"])
+    max_rebases = int(policy["max_rebases_per_pr"])
+    rebase_timeout_hours = int(policy.get("rebase_timeout_hours", 12))
+
+    # Clear stale managed failure/review labels if PR transitioned to WAITING.
+    if result.decision == Decision.WAITING:
+        if allow_triage and (set(result.existing_labels) & MANAGED_BOT_LABELS):
+            _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+            return ApplyOutcome(result=dataclasses.replace(result, applied_action="cleared stale bot labels"))
+        return ApplyOutcome(result=result)
+
+    if result.decision == Decision.ELIGIBLE:
+        if not allow_automerge:
+            return ApplyOutcome(result=dataclasses.replace(result, applied_action="skipped (allow_automerge=false)"))
+        if merges_in_repo >= max_merges:
+            if allow_triage and (set(result.existing_labels) & MANAGED_BOT_LABELS):
+                _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+            return ApplyOutcome(result=dataclasses.replace(result, applied_action="deferred (merge budget reached)"))
+        if not result.ecosystem or not result.deps:
+            return ApplyOutcome(result=dataclasses.replace(result, applied_action="aborted (missing parsed deps)"))
+
+        # Final pre-merge re-verification right before PUT /merge (PR, main ref, AND verifier run/attempt).
+        default_branch = str(repo_cfg["default_branch"])
+        fresh_ref = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
+        fresh_main_sha = str((fresh_ref.get("object") or {}).get("sha", ""))
+        fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+        fresh_ineligible, fresh_holds, _, _, fresh_labels, _ = _check_pr_invariants(
+            policy, repo, fresh_pr, fresh_main_sha
+        )
+        fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
+        fresh_base_sha = str((fresh_pr.get("base") or {}).get("sha", ""))
+        fresh_merge_sha = str(fresh_pr.get("merge_commit_sha") or "")
+        run_still_current = True
+        if result.verifier_workflow_id is not None and result.verifier_run_id is not None:
+            pre_runs = client.paginate_envelope(
+                f"repos/{repo}/actions/workflows/{result.verifier_workflow_id}/runs?event=pull_request&head_sha={result.head_sha}",
+                "workflow_runs",
+            )
+            pre_latest = _select_latest_verifier_run(
+                pre_runs, repo, result.head_ref or str((fresh_pr.get("head") or {}).get("ref", "")),
+                result.head_sha, pr_number,
+            )
+            if (
+                pre_latest is None
+                or int(pre_latest["id"]) != result.verifier_run_id
+                or int(pre_latest.get("run_attempt", 1)) != result.verifier_run_attempt
+                or pre_latest.get("status") != "completed"
+                or pre_latest.get("conclusion") != "success"
+            ):
+                run_still_current = False
+        if (
+            fresh_ineligible
+            or fresh_holds
+            or fresh_head_sha != result.head_sha
+            or (result.checked_base_sha and fresh_main_sha != result.checked_base_sha)
+            or fresh_base_sha != fresh_main_sha
+            or fresh_pr.get("mergeable") is not True
+            or (result.checked_merge_sha and fresh_merge_sha != result.checked_merge_sha)
+            or not run_still_current
+        ):
+            return ApplyOutcome(
+                result=dataclasses.replace(
+                    result,
+                    decision=(
+                        Decision.REVIEW
+                        if fresh_holds
+                        else (Decision.WAITING if not run_still_current else Decision.UNKNOWN)
+                    ),
+                    reasons=result.reasons + (
+                        "pre_merge_verifier_run_changed"
+                        if not run_still_current
+                        else "pre_merge_freshness_check_failed",
+                    ),
+                    applied_action="aborted before merge (state changed)",
+                )
+            )
+
+        title, body = build_clean_squash_message(pr_number, result.ecosystem, list(result.deps))
+        try:
+            merge_resp = client.request_json(
+                "PUT",
+                f"repos/{repo}/pulls/{pr_number}/merge",
+                {
+                    "sha": result.head_sha,
+                    "merge_method": "squash",
+                    "commit_title": title,
+                    "commit_message": body,
+                },
+            )
+        except Exception as exc:
+            # Ambiguous merge outcome: consume merge budget and halt further writes in this repo!
+            return ApplyOutcome(
+                result=dataclasses.replace(
+                    result,
+                    decision=Decision.UNKNOWN,
+                    reasons=result.reasons + (f"merge_request_error:{type(exc).__name__}",),
+                    applied_action="merge request failed (repo halted for safety)",
+                ),
+                merge_consumed=True,
+                halt_repo=True,
+                error=f"{repo}#{pr_number}: merge request failed: {exc}",
+            )
+
+        if not isinstance(merge_resp, dict) or merge_resp.get("merged") is not True:
+            return ApplyOutcome(
+                result=dataclasses.replace(
+                    result,
+                    decision=Decision.UNKNOWN,
+                    reasons=result.reasons + ("merge_not_confirmed",),
+                    applied_action="merge not confirmed (repo halted for safety)",
+                ),
+                merge_consumed=True,
+                halt_repo=True,
+                error=f"{repo}#{pr_number}: merge response did not confirm merged=true: {merge_resp}",
+            )
+
+        landed_sha = str(merge_resp.get("sha", ""))
+        sha_re = sha_regex_for_format(repo_cfg["object_format"])
+        if not sha_re.fullmatch(landed_sha):
+            return ApplyOutcome(
+                result=dataclasses.replace(result, applied_action="merged (unexpected landed SHA)"),
+                merge_consumed=True,
+                halt_repo=True,
+                error=f"{repo}#{pr_number}: unexpected landed SHA {landed_sha!r}",
+            )
+
+        # Post-merge landed-commit ancestry verification (merge already committed!).
+        post_merge_error: str | None = None
+        halt_repo = False
+        try:
+            landed = client.get_json(f"repos/{repo}/git/commits/{landed_sha}")
+            landed_parents = [str(p.get("sha", "")) for p in landed.get("parents") or []]
+            if result.checked_base_sha and landed_parents != [result.checked_base_sha]:
+                post_merge_error = (
+                    f"CRITICAL: Post-merge parent mismatch on {repo}#{pr_number} "
+                    f"(landed {landed_sha[:12]}): expected {result.checked_base_sha}, got {landed_parents}"
+                )
+                halt_repo = True
+        except Exception as exc:
+            post_merge_error = f"{repo}#{pr_number}: post-merge commit verification failed: {exc}"
+            halt_repo = True
+
+        # Best-effort cleanup of stale bot labels ONLY when no critical incident halted the repo.
+        cleanup_note = ""
+        if not halt_repo and allow_triage and (set(fresh_labels) & MANAGED_BOT_LABELS):
+            try:
+                _sync_bot_labels(client, repo, pr_number, fresh_labels, set(), ensured_labels)
+            except RateLimitError as exc:
+                cleanup_note = " (label cleanup rate-limited)"
+                halt_repo = True
+                if post_merge_error is None:
+                    post_merge_error = f"{repo}#{pr_number}: post-merge label cleanup rate-limited: {exc}"
+            except Exception as exc:
+                cleanup_note = " (label cleanup warning)"
+                if post_merge_error is None:
+                    post_merge_error = f"{repo}#{pr_number}: post-merge label cleanup warning: {exc}"
+
+        return ApplyOutcome(
+            result=dataclasses.replace(result, applied_action=f"merged ({landed_sha[:12]}){cleanup_note}"),
+            merge_consumed=True,
+            halt_repo=halt_repo,
+            error=post_merge_error,
+        )
+
+    if not allow_triage:
+        return ApplyOutcome(result=dataclasses.replace(result, applied_action="skipped (allow_triage=false)"))
+
+    if result.decision == Decision.STALE:
+        # Re-read PR invariants before issuing rebase (prevents rebasing a newly held/closed PR).
+        default_branch = str(repo_cfg["default_branch"])
+        fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+        fresh_ref = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
+        fresh_main_sha = str((fresh_ref.get("object") or {}).get("sha", ""))
+        fresh_ineligible, fresh_holds, _, _, fresh_labels, fresh_assignees = _check_pr_invariants(
+            policy, repo, fresh_pr, fresh_main_sha
+        )
+        fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
+        if fresh_ineligible or fresh_head_sha != result.head_sha:
+            return ApplyOutcome(
+                result=dataclasses.replace(
+                    result,
+                    decision=Decision.INELIGIBLE if fresh_ineligible else Decision.UNKNOWN,
+                    reasons=result.reasons + tuple(fresh_ineligible or ["pr_head_changed_before_rebase"]),
+                    applied_action="aborted rebase (PR state changed)",
+                )
+            )
+        if fresh_holds:
+            held = dataclasses.replace(
+                result,
+                decision=Decision.REVIEW,
+                reasons=result.reasons + tuple(fresh_holds),
+                existing_labels=fresh_labels,
+                existing_assignees=fresh_assignees,
+            )
+            return ApplyOutcome(
+                result=_post_alert(client, repo, pr_number, maintainer, app_bot_login, held, ensured_labels)
+            )
+
+        result = dataclasses.replace(
+            result, existing_labels=fresh_labels, existing_assignees=fresh_assignees
+        )
+        bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
+        plain_rebases = [
+            c for c in bot_comments if str(c.get("body", "")).strip() == "@dependabot rebase"
+        ]
+        track_id, tracked_reqs = _parse_rebase_tracking(bot_comments)
+        now = now_utc or dt.datetime.now(dt.timezone.utc)
+
+        # Recover incomplete tracking when an earlier sweep posted `@dependabot rebase` but tracker write failed.
+        if len(plain_rebases) > len(tracked_reqs):
+            raw_plain_at = plain_rebases[-1].get("created_at")
+            last_tracked_at = tracked_reqs[-1]["at"] if tracked_reqs else ""
+            if (
+                isinstance(raw_plain_at, str)
+                and raw_plain_at
+                and (not result.commit_date or raw_plain_at >= result.commit_date)
+                and raw_plain_at >= last_tracked_at
+                and not any(r["head"] == result.head_sha for r in tracked_reqs)
+            ):
+                tracked_reqs = tracked_reqs + [{"head": result.head_sha, "at": raw_plain_at}]
+                _upsert_rebase_tracking(client, repo, pr_number, track_id, tracked_reqs)
+
+        total_rebases = max(len(plain_rebases), len(tracked_reqs))
+
+        # Check escalation BEFORE clearing managed labels so escalated PRs never lose `dependency-failed`!
+        existing_for_head = [r for r in tracked_reqs if r["head"] == result.head_sha]
+        if existing_for_head:
+            req_time = _parse_iso_utc(existing_for_head[-1]["at"])
+            if req_time is not None and (now - req_time).total_seconds() / 3600.0 >= rebase_timeout_hours:
+                escalated = dataclasses.replace(
+                    result,
+                    decision=Decision.BLOCKED,
+                    reasons=result.reasons + (f"rebase_stalled:{result.head_sha[:12]}",),
+                )
+                return ApplyOutcome(
+                    result=_post_alert(
+                        client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                    )
+                )
+            if set(result.existing_labels) & MANAGED_BOT_LABELS:
+                _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+            return ApplyOutcome(
+                result=dataclasses.replace(result, applied_action="rebase already requested for head")
+            )
+
+        if total_rebases >= max_rebases:
+            escalated = dataclasses.replace(
+                result,
+                decision=Decision.BLOCKED,
+                reasons=result.reasons + (f"rebase_limit_exceeded:{total_rebases}",),
+            )
+            return ApplyOutcome(
+                result=_post_alert(
+                    client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                )
+            )
+
+        if set(result.existing_labels) & MANAGED_BOT_LABELS:
+            _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+
+        # Plain `@dependabot rebase` body first so Dependabot parses it reliably.
+        client.request_json(
+            "POST",
+            f"repos/{repo}/issues/{pr_number}/comments",
+            {"body": "@dependabot rebase"},
+        )
+        new_reqs = tracked_reqs + [
+            {"head": result.head_sha, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        ]
+        _upsert_rebase_tracking(client, repo, pr_number, track_id, new_reqs)
+        return ApplyOutcome(result=dataclasses.replace(result, applied_action="posted @dependabot rebase"))
+
+    if result.decision in (Decision.BLOCKED, Decision.REVIEW):
+        return ApplyOutcome(
+            result=_post_alert(client, repo, pr_number, maintainer, app_bot_login, result, ensured_labels)
+        )
+
+    return ApplyOutcome(result=result)
+
+
+def _post_alert(
+    client: GitHubClient,
+    repo: str,
+    pr_number: int,
+    maintainer: str,
+    app_bot_login: str,
+    result: EvaluationResult,
+    ensured_labels: set[tuple[str, str]],
+) -> EvaluationResult:
+    if result.decision == Decision.BLOCKED:
+        desired_labels = {"dependency-failed"}
+    elif any(r.startswith("major_update:") for r in result.reasons):
+        desired_labels = {"dependency-major"}
+    else:
+        desired_labels = {"dependency-review"}
+
+    marker = _status_marker(result.head_sha, result.decision, result.reasons)
+    bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
+    already_notified = any(marker in str(c.get("body", "")) for c in bot_comments)
+
+    # Idempotent assignment with response verification.
+    if maintainer not in result.existing_assignees:
+        assign_resp = client.request_json(
+            "POST",
+            f"repos/{repo}/issues/{pr_number}/assignees",
+            {"assignees": [maintainer]},
+        )
+        returned_assignees = {
+            str(a.get("login", ""))
+            for a in (assign_resp.get("assignees") or [])
+            if isinstance(a, dict)
+        } if isinstance(assign_resp, dict) else set()
+        if maintainer not in returned_assignees:
+            raise RuntimeError(
+                f"GitHub did not apply assignee {maintainer!r} on {repo}#{pr_number}"
+            )
+
+    if not already_notified:
+        reason_lines = "\n".join(f"- `{r}`" for r in result.reasons)
+        run_line = f"\nFailed verification run: {result.failed_run_url}\n" if result.failed_run_url else "\n"
+        comment_body = (
+            f"@{maintainer} Dependabot PR #{pr_number} is **{result.decision.value}** "
+            f"at `{result.head_sha[:12]}` and will not auto-merge.\n"
+            f"{run_line}\nReasons:\n{reason_lines}\n\n{marker}"
+        )
+        client.request_json(
+            "POST",
+            f"repos/{repo}/issues/{pr_number}/comments",
+            {"body": comment_body},
+        )
+    _sync_bot_labels(client, repo, pr_number, result.existing_labels, desired_labels, ensured_labels)
+    action = "alerted maintainer" if not already_notified else "labels synced (already alerted)"
+    return dataclasses.replace(result, applied_action=action)
+
+
 def reconcile_all(
-    client: GitHubClient, policy: dict[str, Any]
+    client: GitHubClient,
+    policy: dict[str, Any],
+    *,
+    apply: bool = False,
+    only_repos: set[str] | None = None,
+    now_utc: dt.datetime | None = None,
+    mergeable_retry_delay_s: float = 2.0,
 ) -> tuple[list[EvaluationResult], list[str]]:
-    """Evaluate all repositories, isolating per-repo and per-PR errors to preserve partial results."""
+    """Evaluate (and optionally act on) configured repositories, isolating per-repo/PR errors."""
+    validate_policy(policy)
     results: list[EvaluationResult] = []
     errors: list[str] = []
+    ensured_labels: set[tuple[str, str]] = set()
+    enforce = apply and policy["mode"] == "enforce"
+
     for repo, repo_cfg in policy["repositories"].items():
+        if only_repos and repo not in only_repos:
+            continue
+        merges_in_repo = 0
+        repo_halted = False
         try:
-            default_branch = repo_cfg["default_branch"]
+            default_branch = str(repo_cfg["default_branch"])
+            expected_sha_re = sha_regex_for_format(str(repo_cfg["object_format"]))
             ref_data = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
             live_main_sha = str((ref_data.get("object") or {}).get("sha", ""))
-            wf_list = client.get_json(f"repos/{repo}/actions/workflows?per_page=100")
+            if not expected_sha_re.fullmatch(live_main_sha):
+                raise RuntimeError(
+                    f"object_format mismatch on {repo}: configured {repo_cfg['object_format']}, "
+                    f"live {default_branch} SHA={live_main_sha!r}"
+                )
+            workflows = client.paginate_envelope(f"repos/{repo}/actions/workflows", "workflows")
             wf_ids = {
                 str(wf["path"]): int(wf["id"])
-                for wf in (wf_list.get("workflows") or [])
+                for wf in workflows
                 if wf.get("state") == "active"
             }
             open_prs = client.paginate(f"repos/{repo}/pulls?state=open&base={default_branch}")
         except Exception as exc:
-            err_msg = f"{repo}: repository API read failed ({type(exc).__name__}: {exc})"
+            err_msg = f"{repo}: repository API preflight failed ({type(exc).__name__}: {exc})"
             errors.append(err_msg)
             results.append(
                 EvaluationResult(
@@ -804,25 +2688,86 @@ def reconcile_all(
             continue
 
         for summary in open_prs:
-            user = summary.get("user") or {}
-            if user.get("id") != policy["dependabot_bot_id"]:
-                continue
-            pr_num = int(summary["number"])
+            pr_num: int | None = None
+            pr_url = ""
+            pr_head = ""
             try:
+                if not isinstance(summary, dict):
+                    raise TypeError(f"Expected dict PR summary, got {type(summary).__name__}")
+                user = summary.get("user") or {}
+                if user.get("id") != policy["dependabot_bot_id"]:
+                    continue
+                pr_num = int(summary["number"])
+                pr_url = str(summary.get("html_url", ""))
+                pr_head = str((summary.get("head") or {}).get("sha", ""))
+                if repo_halted:
+                    results.append(
+                        EvaluationResult(
+                            repo=repo,
+                            pr_number=pr_num,
+                            pr_url=pr_url,
+                            ecosystem=None,
+                            head_sha=pr_head,
+                            decision=Decision.UNKNOWN,
+                            reasons=("repo_halted_after_earlier_incident",),
+                            next_action="Inspect earlier controller error for this repository",
+                        )
+                    )
+                    continue
                 full_pr = client.get_json(f"repos/{repo}/pulls/{pr_num}")
+                ev = evaluate_pr(
+                    client,
+                    policy,
+                    repo,
+                    full_pr,
+                    live_main_sha,
+                    wf_ids,
+                    now_utc=now_utc,
+                    mergeable_retry_delay_s=mergeable_retry_delay_s,
+                )
+                if enforce:
+                    outcome = apply_decision(
+                        client,
+                        policy,
+                        ev,
+                        merges_in_repo,
+                        ensured_labels,
+                        now_utc=now_utc,
+                    )
+                    ev = outcome.result
+                    if outcome.merge_consumed:
+                        merges_in_repo += 1
+                    if outcome.error:
+                        errors.append(outcome.error)
+                    if outcome.halt_repo:
+                        repo_halted = True
+                results.append(ev)
+            except RateLimitError as exc:
+                err_msg = f"{repo}#{pr_num}: rate limit reached, halting repo ({exc})"
+                errors.append(err_msg)
+                repo_halted = True
                 results.append(
-                    evaluate_pr(client, policy, repo, full_pr, live_main_sha, wf_ids)
+                    EvaluationResult(
+                        repo=repo,
+                        pr_number=pr_num,
+                        pr_url=pr_url,
+                        ecosystem=None,
+                        head_sha=pr_head,
+                        decision=Decision.UNKNOWN,
+                        reasons=("rate_limit_exhausted",),
+                        next_action="Retry on next scheduled sweep",
+                    )
                 )
             except Exception as exc:
-                err_msg = f"{repo}#{pr_num}: PR evaluation failed ({type(exc).__name__}: {exc})"
+                err_msg = f"{repo}#{pr_num}: PR reconciliation failed ({type(exc).__name__}: {exc})"
                 errors.append(err_msg)
                 results.append(
                     EvaluationResult(
                         repo=repo,
                         pr_number=pr_num,
-                        pr_url=str(summary.get("html_url", "")),
+                        pr_url=pr_url,
                         ecosystem=None,
-                        head_sha=str((summary.get("head") or {}).get("sha", "")),
+                        head_sha=pr_head,
                         decision=Decision.UNKNOWN,
                         reasons=(f"pr_evaluation_error:{type(exc).__name__}",),
                         next_action="Inspect controller logs and retry on next sweep",
@@ -832,13 +2777,12 @@ def reconcile_all(
 
 
 def _md_escape(text: str) -> str:
-    """Escape Markdown table separators and backticks."""
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "'").replace("\n", " ")
 
 
 def render_markdown_summary(
     policy_digest: str,
-    mode: str,
+    effective_mode: str,
     results: list[EvaluationResult],
     errors: list[str] | None = None,
 ) -> str:
@@ -846,7 +2790,7 @@ def render_markdown_summary(
     lines = [
         "## Dependabot Reconciliation Summary",
         "",
-        f"- Mode: `{_md_escape(mode)}`",
+        f"- Effective mode: `{_md_escape(effective_mode)}`",
         f"- Policy SHA-256: `{policy_digest[:16]}`",
         f"- Records evaluated: `{len(results)}`",
         f"- Controller errors: `{len(err_list)}`",
@@ -857,7 +2801,7 @@ def render_markdown_summary(
         return "\n".join(lines) + "\n"
     lines.extend(
         [
-            "| Repository | PR | Ecosystem | Decision | Reasons | Evidence / Next action |",
+            "| Repository | PR | Ecosystem | Decision | Reasons | Action / Evidence |",
             "|---|---|---|---|---|---|",
         ]
     )
@@ -869,7 +2813,7 @@ def render_markdown_summary(
             pr_cell = f"[#{r.pr_number}]({r.pr_url})"
         else:
             pr_cell = f"#{r.pr_number}"
-        action = _md_escape(r.next_action)
+        action = _md_escape(r.applied_action or r.next_action)
         if r.failed_run_url:
             action = f"[failed run]({r.failed_run_url}) — {action}"
         lines.append(
@@ -884,11 +2828,23 @@ def render_markdown_summary(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Evaluate Dependabot PRs across RefineID repos.")
+    parser = argparse.ArgumentParser(description="Reconcile Dependabot PRs across RefineID repos.")
     parser.add_argument(
         "--policy",
         type=Path,
         default=Path(__file__).resolve().parent.parent / "policy" / "dependabot-policy.json",
+    )
+    parser.add_argument(
+        "--repo",
+        action="append",
+        dest="repos",
+        default=None,
+        help="Limit reconciliation to specific full repo name(s), e.g. refineid/core",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute authorized merges, rebases, and alerts (requires policy mode=enforce).",
     )
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -896,13 +2852,20 @@ def main(argv: list[str] | None = None) -> int:
     raw_policy = args.policy.read_bytes()
     policy_digest = hashlib.sha256(raw_policy).hexdigest()
     policy = json.loads(raw_policy.decode("utf-8"))
-    mode = str(policy.get("mode", "dry-run"))
-    if mode != "dry-run":
-        raise SystemExit(f"Refusing non-dry-run mode {mode!r} in read-only controller.")
+    validate_policy(policy)
+    effective_mode = "enforce" if (args.apply and policy["mode"] == "enforce") else "dry-run"
+
+    only_repos: set[str] | None = set(args.repos) if args.repos else None
+    if only_repos:
+        unknown = sorted(only_repos - set(policy["repositories"].keys()))
+        if unknown:
+            raise SystemExit(f"Unconfigured repository argument(s): {', '.join(unknown)}")
 
     client = GhCliClient()
-    results, errors = reconcile_all(client, policy)
-    summary = render_markdown_summary(policy_digest, mode, results, errors)
+    results, errors = reconcile_all(
+        client, policy, apply=(effective_mode == "enforce"), only_repos=only_repos
+    )
+    summary = render_markdown_summary(policy_digest, effective_mode, results, errors)
     print(summary)
 
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
