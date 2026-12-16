@@ -355,6 +355,13 @@ def _make_cargo_eligible_client(
             {"name": f"Verify Dependabot pull request on {merge_sha}", "conclusion": "success"}
         ],
     }
+    vet_job_obj = {
+        "name": "verify-vet",
+        "conclusion": "success",
+        "steps": [
+            {"name": f"Verify Dependabot pull request on {merge_sha}", "conclusion": "success"}
+        ],
+    }
     client = FakeClient(
         json_map={
             f"repos/{repo}/git/ref/heads/main": {"object": {"sha": main_sha}},
@@ -382,7 +389,7 @@ def _make_cargo_eligible_client(
             (f"repos/{repo}/actions/workflows/101/runs?event=pull_request&head_sha={head_sha}", "workflow_runs"): [
                 run_obj
             ],
-            (f"repos/{repo}/actions/runs/9001/attempts/1/jobs", "jobs"): [job_obj],
+            (f"repos/{repo}/actions/runs/9001/attempts/1/jobs", "jobs"): [job_obj, vet_job_obj],
         },
         tree_blobs={
             (repo, main_sha, "Cargo.lock"): ("100644", BLOB_OLD_SHA, VALID_CARGO_LOCK_OLD),
@@ -822,6 +829,21 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
         )
         self.assertEqual(r_dup.decision, dr.Decision.BLOCKED)
         self.assertIn("duplicate_required_jobs:verify-cargo", r_dup.reasons)
+
+        # 2b. Unvetted PR (verify-vet succeeds with skipped SHA step) -> silent WAITING, even after >24h!
+        old_updated = (NOW_UTC - dt.timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pr_unvet = _make_pr(updated_at=old_updated)
+        c_unvet, pr_unvet = _make_cargo_eligible_client(pr=pr_unvet)
+        c_unvet.envelopes[("repos/refineid/core/actions/runs/9001/attempts/1/jobs", "jobs")][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+        ]
+        r_unvet = dr.evaluate_pr(
+            c_unvet, policy, "refineid/core", pr_unvet, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_unvet.decision, dr.Decision.WAITING)
+        self.assertEqual(r_unvet.reasons, ("waiting_for_vet",))
 
         # 3. Refreshed PR after `mergeable: null` catches newly added `hold` label!
         pr_null = _make_pr(mergeable=None)

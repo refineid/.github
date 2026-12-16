@@ -2006,6 +2006,7 @@ def evaluate_pr(
                 step_re = compile_step_sha_pattern(str(eco_cfg["step_sha_pattern"]), object_format)
                 job_shas: dict[str, set[str]] = {}
                 job_counts: collections.Counter[str] = collections.Counter()
+                vet_waiting = False
                 for job in jobs:
                     jname = str(job.get("name", ""))
                     if jname not in required_jobs:
@@ -2016,12 +2017,18 @@ def evaluate_pr(
                         failed_run_url = run_url
                         continue
                     shas_for_job: set[str] = set()
+                    vet_step_skipped = False
                     for step in job.get("steps") or []:
-                        if step.get("conclusion") != "success":
-                            continue
+                        step_conclusion = step.get("conclusion")
                         sm = step_re.fullmatch(str(step.get("name", "")))
-                        if sm:
+                        if not sm:
+                            continue
+                        if step_conclusion == "success":
                             shas_for_job.add(sm.group("sha"))
+                        elif jname == "verify-vet" and step_conclusion == "skipped":
+                            vet_step_skipped = True
+                    if jname == "verify-vet" and not shas_for_job and vet_step_skipped:
+                        vet_waiting = True
                     job_shas[jname] = shas_for_job
 
                 missing_jobs = sorted(required_jobs - set(job_shas.keys()))
@@ -2030,6 +2037,8 @@ def evaluate_pr(
                     blocked_reasons.append(f"duplicate_required_jobs:{','.join(dup_jobs)}")
                 elif missing_jobs:
                     blocked_reasons.append(f"missing_required_jobs:{','.join(missing_jobs)}")
+                elif vet_waiting:
+                    waiting_reasons.append("waiting_for_vet")
                 else:
                     bad_step_jobs = [j for j in sorted(required_jobs) if len(job_shas[j]) != 1]
                     all_job_shas = {next(iter(job_shas[j])) for j in required_jobs if len(job_shas[j]) == 1}
@@ -2111,7 +2120,9 @@ def evaluate_pr(
                 waiting_reasons.append("verifier_rerun_changed_during_evaluation")
 
     # 7. Persistent age escalation for stuck Unknown/Waiting PRs (including Unknown with review reasons).
-    if not blocked_reasons and (unknown_reasons or (waiting_reasons and not review_reasons)):
+    # Unvetted PRs waiting for upstream cargo-vet audits are intentionally quiet until overdue.
+    non_vet_waiting = [r for r in waiting_reasons if r != "waiting_for_vet"]
+    if not blocked_reasons and (unknown_reasons or (non_vet_waiting and not review_reasons)):
         persistent_hours = int(policy.get("persistent_unknown_hours", 24))
         now = now_utc or dt.datetime.now(dt.timezone.utc)
         ref_time = _parse_iso_utc(pr.get("updated_at")) or _parse_iso_utc(commit_date)

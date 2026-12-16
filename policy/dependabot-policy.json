@@ -80,7 +80,7 @@
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
-          "required_jobs": ["verify-cargo"],
+          "required_jobs": ["verify-cargo", "verify-vet"],
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
@@ -110,7 +110,7 @@
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
-          "required_jobs": ["verify"],
+          "required_jobs": ["verify", "verify-vet"],
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
@@ -143,7 +143,7 @@
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
-          "required_jobs": ["verify"],
+          "required_jobs": ["verify", "verify-vet"],
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
