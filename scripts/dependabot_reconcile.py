@@ -942,11 +942,13 @@ def _yaml_contains_secret_expression(node: Any) -> bool:
     return False
 
 
-def verify_workflow_is_readonly_safe(doc: dict[Any, Any], raw_text: str = "") -> list[str]:
-    """Enforce that an allowlisted workflow is strictly read-only, secret-free, and GitHub-hosted."""
+def verify_workflow_is_readonly_safe(
+    doc: dict[Any, Any], raw_text: str = "", only_jobs: set[str] | None = None
+) -> list[str]:
+    """Enforce that an allowlisted workflow (or its changed jobs) is strictly read-only, secret-free, and GitHub-hosted."""
     del raw_text  # Inspect decoded YAML AST, not raw text (catches YAML escape sequences & ignores comments).
     reasons: list[str] = []
-    if _yaml_contains_secret_expression(doc):
+    if only_jobs is None and _yaml_contains_secret_expression(doc):
         reasons.append("workflow_references_secrets")
 
     triggers, trig_err = _extract_workflow_triggers(doc)
@@ -966,9 +968,13 @@ def verify_workflow_is_readonly_safe(doc: dict[Any, Any], raw_text: str = "") ->
         return reasons
 
     for job_id, job in jobs.items():
+        if only_jobs is not None and str(job_id) not in only_jobs:
+            continue
         if not isinstance(job, dict):
             reasons.append(f"workflow_invalid_job:{job_id}")
             continue
+        if only_jobs is not None and _yaml_contains_secret_expression(job):
+            reasons.append("workflow_references_secrets")
         if "uses" in job:
             reasons.append(f"workflow_reusable_job_disallowed:{job_id}")
         if "environment" in job:
@@ -1034,11 +1040,6 @@ def verify_workflow_uses_only_change(
     if not isinstance(old_doc, dict) or not isinstance(new_doc, dict):
         return False, "workflow_not_mapping", []
 
-    for label, doc, txt in (("old", old_doc, old_text), ("new", new_doc, new_text)):
-        safety_errs = verify_workflow_is_readonly_safe(doc, txt)
-        if safety_errs:
-            return False, f"{label}_{safety_errs[0]}", []
-
     old_uses: list[tuple[str, str]] = []
     new_uses: list[tuple[str, str]] = []
     old_norm = _normalize_actions_workflow(old_doc, old_uses)
@@ -1066,6 +1067,16 @@ def verify_workflow_uses_only_change(
 
     if not ast_changes:
         return False, "workflow_no_uses_sha_change", []
+
+    changed_jobs = {
+        loc.split(".")[1]
+        for loc, *_ in ast_changes
+        if loc.startswith("jobs.") and len(loc.split(".")) >= 2
+    }
+    for label, doc, txt in (("old", old_doc, old_text), ("new", new_doc, new_text)):
+        safety_errs = verify_workflow_is_readonly_safe(doc, txt, only_jobs=changed_jobs or None)
+        if safety_errs:
+            return False, f"{label}_{safety_errs[0]}", []
 
     old_lines = old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
