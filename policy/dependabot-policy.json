@@ -226,6 +226,7 @@
             ".github/workflows/dependabot-verify.yml"
           ],
           "excluded_workflow_files": [
+            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml"
           ]
         }
