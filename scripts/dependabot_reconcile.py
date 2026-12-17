@@ -321,6 +321,8 @@ def validate_policy(policy: Any) -> None:
     if "persistent_unknown_hours" in policy:
         _require_int(policy, "persistent_unknown_hours", "policy", min_value=1, max_value=336)
     _require_bool(policy, "disallow_zero_major", "policy")
+    if "allow_zero_major_patch" in policy:
+        _require_bool(policy, "allow_zero_major_patch", "policy")
     _require_bool(policy, "disallow_prerelease", "policy")
 
     for list_key in ("allowed_committer_logins", "allowed_update_types", "manual_review_package_patterns"):
@@ -398,6 +400,8 @@ def classify_version(
     disallow_prerelease: bool,
     *,
     ecosystem: str = "cargo",
+    update_type: str | None = None,
+    allow_zero_major_patch: bool = False,
 ) -> list[str]:
     """Validate a single version string using ecosystem-appropriate SemVer rules."""
     is_actions = ecosystem == "github_actions"
@@ -407,7 +411,12 @@ def classify_version(
             return ["prerelease_version"]
         return ["unrecognized_version_format"]
     if disallow_zero_major and parsed[0] == 0:
-        return ["zero_major_version"]
+        if not (
+            allow_zero_major_patch
+            and parsed[1] > 0
+            and update_type == "version-update:semver-patch"
+        ):
+            return ["zero_major_version"]
     return []
 
 
@@ -418,6 +427,7 @@ def classify_version_delta(
     disallow_zero_major: bool,
     disallow_prerelease: bool,
     ecosystem: str = "cargo",
+    allow_zero_major_patch: bool = False,
 ) -> tuple[str | None, list[str]]:
     """Independently compute actual SemVer update type from old -> new versions."""
     is_actions = ecosystem == "github_actions"
@@ -431,7 +441,15 @@ def classify_version_delta(
             reasons.append("unrecognized_version_format")
         return None, reasons
     if disallow_zero_major and (old_t[0] == 0 or new_t[0] == 0):
-        reasons.append("zero_major_version")
+        is_zero_major_patch = (
+            old_t[0] == 0
+            and new_t[0] == 0
+            and old_t[1] > 0
+            and new_t[1] == old_t[1]
+            and new_t[2] > old_t[2]
+        )
+        if not (allow_zero_major_patch and is_zero_major_patch):
+            reasons.append("zero_major_version")
     if new_t <= old_t:
         reasons.append("version_downgrade_or_equal")
         return None, reasons
@@ -506,6 +524,7 @@ def inspect_cargo_lock_delta(
     allowed_update_types: set[str],
     disallow_zero_major: bool,
     disallow_prerelease: bool,
+    allow_zero_major_patch: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Verify Cargo.lock delta matches declared updates (versions, checksums, sources, deps)."""
     reasons: list[str] = []
@@ -674,6 +693,7 @@ def inspect_cargo_lock_delta(
             disallow_zero_major=disallow_zero_major,
             disallow_prerelease=disallow_prerelease,
             ecosystem="cargo",
+            allow_zero_major_patch=allow_zero_major_patch,
         )
         for dr in delta_reasons:
             reasons.append(f"cargo_lock_{dr}:{name}@{old_ver}->{new_ver}")
@@ -752,6 +772,7 @@ def inspect_gradle_catalog_delta(
     allowed_update_types: set[str],
     disallow_zero_major: bool,
     disallow_prerelease: bool,
+    allow_zero_major_patch: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Conservatively verify `gradle/libs.versions.toml` changes against declared updates."""
     reasons: list[str] = []
@@ -873,6 +894,7 @@ def inspect_gradle_catalog_delta(
             disallow_zero_major=disallow_zero_major,
             disallow_prerelease=disallow_prerelease,
             ecosystem="gradle",
+            allow_zero_major_patch=allow_zero_major_patch,
         )
         for dr in delta_reasons:
             reasons.append(f"gradle_catalog_{dr}:{coord}@{old_ver}->{new_ver}")
@@ -1163,6 +1185,7 @@ def verify_action_pin_changes(
     allowed_update_types: set[str],
     disallow_zero_major: bool,
     disallow_prerelease: bool,
+    allow_zero_major_patch: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Bind workflow pin changes to declared dependencies and verified upstream release tags."""
     reasons: list[str] = []
@@ -1248,6 +1271,7 @@ def verify_action_pin_changes(
             disallow_zero_major=disallow_zero_major,
             disallow_prerelease=disallow_prerelease,
             ecosystem="github_actions",
+            allow_zero_major_patch=allow_zero_major_patch,
         )
         for dr in delta_reasons:
             reasons.append(f"action_{dr}:{ch.action_repo}:{ch.old_comment_tag}->{resolved_new_tag}")
@@ -1736,6 +1760,7 @@ def evaluate_pr(
     sensitive_res = [re.compile(p) for p in policy["manual_review_package_patterns"]]
     allowed_types = set(policy["allowed_update_types"])
     disallow_zero_major = bool(policy["disallow_zero_major"])
+    allow_zero_major_patch = bool(policy.get("allow_zero_major_patch", False))
     disallow_prerelease = bool(policy["disallow_prerelease"])
     parsed_deps: list[DependencyChange] = []
     commit_date: str | None = None
@@ -1842,6 +1867,8 @@ def evaluate_pr(
                     disallow_zero_major=disallow_zero_major,
                     disallow_prerelease=disallow_prerelease,
                     ecosystem=eco_name,
+                    update_type=dep.update_type,
+                    allow_zero_major_patch=allow_zero_major_patch,
                 ):
                     review_reasons.append(f"{v_reason}:{dep.name}@{dep.version}")
                 if any(rx.search(dep.name) for rx in sensitive_res):
@@ -1912,6 +1939,7 @@ def evaluate_pr(
                             allowed_types,
                             disallow_zero_major,
                             disallow_prerelease,
+                            allow_zero_major_patch=allow_zero_major_patch,
                         )
                         matched_declared_deps.update(matched)
                         for pr_r in pin_reasons:
@@ -1945,6 +1973,7 @@ def evaluate_pr(
                             allowed_types,
                             disallow_zero_major,
                             disallow_prerelease,
+                            allow_zero_major_patch=allow_zero_major_patch,
                         )
                         matched_declared_deps.update(matched)
                         for lock_reason in lock_reasons:
@@ -1959,6 +1988,7 @@ def evaluate_pr(
                             allowed_types,
                             disallow_zero_major,
                             disallow_prerelease,
+                            allow_zero_major_patch=allow_zero_major_patch,
                         )
                         matched_declared_deps.update(matched)
                         for grad_reason in grad_reasons:

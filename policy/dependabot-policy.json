@@ -17,6 +17,7 @@
     "version-update:semver-minor"
   ],
   "disallow_zero_major": true,
+  "allow_zero_major_patch": true,
   "disallow_prerelease": true,
   "manual_review_package_patterns": [
     "^aead$",
@@ -38,6 +39,7 @@
     "^ecdsa$",
     "^ed25519",
     "^elliptic-curve$",
+    "^getrandom$",
     "^hkdf$",
     "^hmac$",
     "^native-tls",

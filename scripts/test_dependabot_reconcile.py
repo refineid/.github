@@ -935,10 +935,67 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
 
         # 4. Zero-major, prerelease, and crypto patterns matrix.
         self.assertEqual(dr.classify_version("0.9.7", True, True, ecosystem="cargo"), ["zero_major_version"])
+        self.assertEqual(
+            dr.classify_version(
+                "0.9.7",
+                True,
+                True,
+                ecosystem="cargo",
+                update_type="version-update:semver-patch",
+                allow_zero_major_patch=True,
+            ),
+            [],
+        )
+        self.assertEqual(
+            dr.classify_version(
+                "0.0.2",
+                True,
+                True,
+                ecosystem="cargo",
+                update_type="version-update:semver-patch",
+                allow_zero_major_patch=True,
+            ),
+            ["zero_major_version"],
+        )
+        self.assertEqual(
+            dr.classify_version(
+                "0.16.0",
+                True,
+                True,
+                ecosystem="cargo",
+                update_type="version-update:semver-minor",
+                allow_zero_major_patch=True,
+            ),
+            ["zero_major_version"],
+        )
+        self.assertEqual(
+            dr.classify_version_delta(
+                "0.9.7", "0.9.8", disallow_zero_major=True, disallow_prerelease=True, allow_zero_major_patch=True
+            ),
+            ("version-update:semver-patch", []),
+        )
+        self.assertEqual(
+            dr.classify_version_delta(
+                "0.15.0", "0.16.0", disallow_zero_major=True, disallow_prerelease=True, allow_zero_major_patch=True
+            ),
+            ("version-update:semver-minor", ["zero_major_version"]),
+        )
+        self.assertEqual(
+            dr.classify_version_delta(
+                "0.0.1", "0.0.2", disallow_zero_major=True, disallow_prerelease=True, allow_zero_major_patch=True
+            ),
+            ("version-update:semver-patch", ["zero_major_version"]),
+        )
+        self.assertEqual(
+            dr.classify_version_delta(
+                "0.9.7", "1.0.0", disallow_zero_major=True, disallow_prerelease=True, allow_zero_major_patch=True
+            ),
+            ("version-update:semver-major", ["zero_major_version"]),
+        )
         self.assertEqual(dr.classify_version("1.2.3-rc.1", True, True, ecosystem="cargo"), ["prerelease_version"])
         self.assertEqual(dr.classify_version("1.2.3-1", True, True, ecosystem="cargo"), ["prerelease_version"])
         sensitive_res = [dr.re.compile(p) for p in policy["manual_review_package_patterns"]]
-        for crate in ("ring", "curve25519-dalek", "aws-lc-sys", "aes-gcm", "rustls", "bp384", "pcsc"):
+        for crate in ("ring", "curve25519-dalek", "aws-lc-sys", "aes-gcm", "rustls", "bp384", "pcsc", "getrandom"):
             self.assertTrue(any(rx.search(crate) for rx in sensitive_res), crate)
 
         # 5. Cross-repo API failure isolation + malformed null PR summary isolation.
