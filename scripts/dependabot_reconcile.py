@@ -20,6 +20,7 @@ import dataclasses
 import datetime as dt
 import enum
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -29,7 +30,10 @@ import time
 import tomllib
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
 
 try:
     import yaml as _yaml
@@ -79,7 +83,18 @@ ALLOWED_WORKFLOW_WRITE_PERMISSIONS = frozenset({"security-events"})
 HUMAN_HOLD_LABELS = frozenset({"do-not-merge", "hold", "manual-review"})
 DEPENDABOT_YAML_START_RE = re.compile(r"(?m)^---\s*\nupdated-dependencies:\s*\n")
 CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-VALID_ECOSYSTEMS = frozenset({"cargo", "gradle", "github_actions"})
+CRATES_IO_API_BASE = "https://crates.io/api/v1/crates"
+CRATES_IO_USER_AGENT = "refineid-dependabot-controller/1.0 (+https://github.com/refineid/.github)"
+CRATE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+CRATE_VER_RE = re.compile(r"^[0-9A-Za-z._+-]{1,64}$")
+MAVEN_PROP_REF_RE = re.compile(r"^\$\{([A-Za-z0-9_.-]+)\}$")
+MAVEN_ANY_PROP_RE = re.compile(r"\$\{([A-Za-z0-9_.-]+)\}")
+MAVEN_POM_NS = "{http://maven.apache.org/POM/4.0.0}"
+XML_FORBIDDEN_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+MAVEN_SINGLE_TAG_LINE_RE = re.compile(
+    r"^(?P<lead>\s*)<(?P<tag>(?:[A-Za-z0-9_.-]+:)?[A-Za-z0-9_.-]+)>(?P<val>[^<>&]+)</(?P=tag)>(?P<trail>\s*)$"
+)
+VALID_ECOSYSTEMS = frozenset({"cargo", "gradle", "maven", "github_actions"})
 REBASE_STATE_PREFIX = "<!-- refineid-automerge-rebase-state:"
 REBASE_STATE_RE = re.compile(r"<!-- refineid-automerge-rebase-state:(\{.*?\}) -->", re.DOTALL)
 STATUS_MARKER_PREFIX = "<!-- refineid-automerge-status:"
@@ -158,6 +173,10 @@ class GitHubApiError(RuntimeError):
 
 class RateLimitError(GitHubApiError):
     """Raised when GitHub primary or secondary rate limits are exhausted."""
+
+
+class CratesIoLookupError(RuntimeError):
+    """Raised when querying crates.io for version publication metadata fails transiently."""
 
 
 _RUBY_STRICT_YAML_SCRIPT = r"""
@@ -338,6 +357,16 @@ def validate_policy(policy: Any) -> None:
         _require_int(policy, "rebase_timeout_hours", "policy", min_value=1, max_value=168)
     if "persistent_unknown_hours" in policy:
         _require_int(policy, "persistent_unknown_hours", "policy", min_value=1, max_value=336)
+    if "cooldown_days" in policy:
+        _require_int(policy, "cooldown_days", "policy", min_value=1, max_value=30)
+    if "cooldown_supersede_grace_days" in policy:
+        _require_int(policy, "cooldown_supersede_grace_days", "policy", min_value=1, max_value=30)
+    cd_days = int(policy.get("cooldown_days", 7))
+    grace_days = int(policy.get("cooldown_supersede_grace_days", 12))
+    if grace_days < cd_days:
+        raise PolicyValidationError(
+            f"policy.cooldown_supersede_grace_days ({grace_days}) must be >= policy.cooldown_days ({cd_days})"
+        )
     _require_bool(policy, "disallow_zero_major", "policy")
     if "allow_zero_major_patch" in policy:
         _require_bool(policy, "allow_zero_major_patch", "policy")
@@ -519,6 +548,22 @@ class DependencyChange:
 
 
 @dataclasses.dataclass(frozen=True)
+class CargoCooldownDrift:
+    file_path: str
+    crate: str
+    old_version: str
+    declared_version: str
+    actual_version: str
+
+
+@dataclasses.dataclass(frozen=True)
+class CargoCooldownEdgeMismatch:
+    file_path: str
+    reason: str
+    substitutions: tuple[tuple[str, str], ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class WorkflowPinChange:
     location: str
     action_ref: str
@@ -576,6 +621,9 @@ def inspect_cargo_lock_delta(
     disallow_zero_major: bool,
     disallow_prerelease: bool,
     allow_zero_major_patch: bool = False,
+    cooldown_candidates: list[CargoCooldownDrift] | None = None,
+    cooldown_edge_mismatches: list[CargoCooldownEdgeMismatch] | None = None,
+    file_path: str = "Cargo.lock",
 ) -> tuple[list[str], set[str]]:
     """Verify Cargo.lock delta matches declared updates (versions, checksums, sources, deps)."""
     reasons: list[str] = []
@@ -681,17 +729,17 @@ def inspect_cargo_lock_delta(
             return parts[0], parts[1] if len(parts) == 2 else None
 
         def _validate_dep_edges(
-            pkg_name: str, prev_deps: tuple[str, ...], next_deps: tuple[str, ...]
-        ) -> bool:
+            prev_deps: tuple[str, ...], next_deps: tuple[str, ...]
+        ) -> tuple[bool, tuple[tuple[str, str], ...]]:
             if prev_deps == next_deps:
-                return True
+                return True, ()
             prev_set = set(prev_deps)
             next_set = set(next_deps)
             removed_edges = sorted(prev_set - next_set)
             added_edges = sorted(next_set - prev_set)
             # Only permit exact 1-to-1 version-suffix substitutions on declared dependencies.
             if len(removed_edges) != len(added_edges):
-                return False
+                return False, ()
             rem_by_crate: dict[str, list[str | None]] = {}
             add_by_crate: dict[str, list[str | None]] = {}
             for e in removed_edges:
@@ -701,29 +749,56 @@ def inspect_cargo_lock_delta(
                 cn, cv = _parse_edge(e)
                 add_by_crate.setdefault(cn, []).append(cv)
             if set(rem_by_crate.keys()) != set(add_by_crate.keys()):
-                return False
+                return False, ()
             if not set(rem_by_crate.keys()).issubset(set(declared_by_name.keys())):
-                return False
+                return False, ()
+            mismatched_subs: list[tuple[str, str]] = []
             for cn in rem_by_crate:
                 if len(rem_by_crate[cn]) != len(add_by_crate[cn]):
-                    return False
+                    return False, ()
                 # Every replacement edge must carry the declared target version (or disambiguated version).
                 decl_versions = {d.version for d in declared_by_name[cn]}
-                if not all(v is not None and v.split(" ", 1)[0] in decl_versions for v in add_by_crate[cn]):
-                    return False
-            return True
+                for v in add_by_crate[cn]:
+                    if v is None:
+                        return False, ()
+                    ver_tok = v.split(" ", 1)[0]
+                    if ver_tok not in decl_versions:
+                        mismatched_subs.append((cn, ver_tok))
+            if mismatched_subs:
+                return False, tuple(sorted(set(mismatched_subs)))
+            return True, ()
 
         # Same version modified (checksum or dependency-edge tampering on an unchanged version!).
         if old_ver == new_ver:
             if old_cksum != new_cksum:
                 reasons.append(f"cargo_lock_checksum_changed_without_version_bump:{name}@{old_ver}")
-            if not _validate_dep_edges(name, old_deps, new_deps):
-                reasons.append(f"cargo_lock_deps_changed_without_version_bump:{name}@{old_ver}")
+            edges_ok, edge_subs = _validate_dep_edges(old_deps, new_deps)
+            if not edges_ok:
+                edge_reason = f"cargo_lock_deps_changed_without_version_bump:{name}@{old_ver}"
+                reasons.append(edge_reason)
+                if cooldown_edge_mismatches is not None and edge_subs:
+                    cooldown_edge_mismatches.append(
+                        CargoCooldownEdgeMismatch(
+                            file_path=file_path,
+                            reason=f"{file_path}:{edge_reason}",
+                            substitutions=edge_subs,
+                        )
+                    )
             continue
 
         # Version changed: also verify dependency graph did not silently add/remove dependencies!
-        if not _validate_dep_edges(name, old_deps, new_deps):
-            reasons.append(f"cargo_lock_dependency_graph_changed:{name}")
+        edges_ok, edge_subs = _validate_dep_edges(old_deps, new_deps)
+        if not edges_ok:
+            edge_reason = f"cargo_lock_dependency_graph_changed:{name}"
+            reasons.append(edge_reason)
+            if cooldown_edge_mismatches is not None and edge_subs:
+                cooldown_edge_mismatches.append(
+                    CargoCooldownEdgeMismatch(
+                        file_path=file_path,
+                        reason=f"{file_path}:{edge_reason}",
+                        substitutions=edge_subs,
+                    )
+                )
 
         # Version changed: must match declared metadata and actual SemVer delta!
         decls = declared_by_name.get(name)
@@ -736,6 +811,43 @@ def inspect_cargo_lock_delta(
         decl = decls[0]
         if decl.version != new_ver:
             reasons.append(f"cargo_lock_version_mismatch:{name}:declared={decl.version}:actual={new_ver}")
+            if (
+                cooldown_candidates is not None
+                and old_ver != decl.version
+                and not any(rx.search(name) for rx in sensitive_res)
+            ):
+                old_to_new_type, old_to_new_errs = classify_version_delta(
+                    old_ver,
+                    new_ver,
+                    disallow_zero_major=disallow_zero_major,
+                    disallow_prerelease=disallow_prerelease,
+                    ecosystem="cargo",
+                    allow_zero_major_patch=allow_zero_major_patch,
+                )
+                decl_to_new_type, decl_to_new_errs = classify_version_delta(
+                    decl.version,
+                    new_ver,
+                    disallow_zero_major=disallow_zero_major,
+                    disallow_prerelease=disallow_prerelease,
+                    ecosystem="cargo",
+                    allow_zero_major_patch=allow_zero_major_patch,
+                )
+                if (
+                    not old_to_new_errs
+                    and not decl_to_new_errs
+                    and old_to_new_type == decl.update_type
+                    and old_to_new_type in allowed_update_types
+                    and decl_to_new_type == "version-update:semver-patch"
+                ):
+                    cooldown_candidates.append(
+                        CargoCooldownDrift(
+                            file_path=file_path,
+                            crate=name,
+                            old_version=old_ver,
+                            declared_version=decl.version,
+                            actual_version=new_ver,
+                        )
+                    )
             continue
 
         actual_type, delta_reasons = classify_version_delta(
@@ -954,6 +1066,331 @@ def inspect_gradle_catalog_delta(
         elif actual_type != decl.update_type:
             reasons.append(
                 f"gradle_catalog_update_type_mismatch:{coord}:declared={decl.update_type}:actual={actual_type}"
+            )
+        else:
+            matched_declared.add(coord)
+
+    return reasons, matched_declared
+
+
+def _strip_maven_ns(tag: Any, expected_ns: str) -> str | None:
+    if not isinstance(tag, str):
+        return None
+    if expected_ns:
+        if not tag.startswith(expected_ns):
+            return None
+        return tag[len(expected_ns) :]
+    if tag.startswith("{"):
+        return None
+    return tag
+
+
+def _maven_child_text(elem: ET.Element, child_name: str, expected_ns: str) -> str | None:
+    matches: list[ET.Element] = [
+        child for child in elem if _strip_maven_ns(child.tag, expected_ns) == child_name
+    ]
+    if len(matches) != 1 or len(matches[0]) != 0:
+        return None
+    return (matches[0].text or "").strip()
+
+
+def inspect_maven_pom_delta(
+    old_text: str,
+    new_text: str,
+    declared_deps: list[DependencyChange],
+    sensitive_res: list[re.Pattern[str]],
+    allowed_update_types: set[str],
+    disallow_zero_major: bool,
+    disallow_prerelease: bool,
+    allow_zero_major_patch: bool = False,
+) -> tuple[list[str], set[str]]:
+    """Conservatively verify Maven `pom.xml` version-only changes against declared updates."""
+    reasons: list[str] = []
+    matched_declared: set[str] = set()
+    if len(old_text.encode("utf-8")) > 512_000 or len(new_text.encode("utf-8")) > 512_000:
+        return ["maven_pom_exceeds_size_limit"], matched_declared
+    if XML_FORBIDDEN_DECL_RE.search(old_text) or XML_FORBIDDEN_DECL_RE.search(new_text):
+        return ["maven_pom_forbidden_xml_declaration"], matched_declared
+    try:
+        old_root = ET.fromstring(
+            old_text,
+            parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)),
+        )
+        new_root = ET.fromstring(
+            new_text,
+            parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)),
+        )
+    except Exception as exc:
+        return [f"maven_pom_parse_error:{type(exc).__name__}"], matched_declared
+
+    if old_root.tag != new_root.tag or old_root.tag not in (f"{MAVEN_POM_NS}project", "project"):
+        return ["maven_pom_invalid_root"], matched_declared
+    ns = MAVEN_POM_NS if old_root.tag.startswith(MAVEN_POM_NS) else ""
+
+    inline_version_paths = {
+        ("project", "dependencies", "dependency", "version"),
+        ("project", "dependencyManagement", "dependencies", "dependency", "version"),
+        ("project", "build", "plugins", "plugin", "version"),
+        ("project", "build", "pluginManagement", "plugins", "plugin", "version"),
+    }
+    changed_props: dict[str, tuple[str, str]] = {}
+    inline_changes: list[tuple[ET.Element, ET.Element, str, str]] = []
+    structural_errors: list[str] = []
+
+    def _walk_compare(
+        old_el: ET.Element,
+        new_el: ET.Element,
+        path: tuple[str, ...],
+        parent_old: ET.Element | None = None,
+        parent_new: ET.Element | None = None,
+    ) -> None:
+        if old_el.tag != new_el.tag:
+            structural_errors.append(f"maven_pom_tag_changed:{'/'.join(path)}")
+            return
+        if old_el.attrib != new_el.attrib:
+            structural_errors.append(f"maven_pom_attr_changed:{'/'.join(path)}")
+            return
+        if (old_el.tail or "") != (new_el.tail or ""):
+            structural_errors.append(f"maven_pom_tail_changed:{'/'.join(path)}")
+            return
+        if (old_el.text or "") != (new_el.text or ""):
+            old_val = (old_el.text or "").strip()
+            new_val = (new_el.text or "").strip()
+            if len(path) == 3 and path[:2] == ("project", "properties") and isinstance(old_el.tag, str):
+                prop_name = path[2]
+                if len(old_el) != 0 or len(new_el) != 0 or not old_val or not new_val:
+                    structural_errors.append(f"maven_pom_invalid_property:{prop_name}")
+                elif prop_name in changed_props:
+                    structural_errors.append(f"maven_pom_duplicate_property:{prop_name}")
+                else:
+                    changed_props[prop_name] = (old_val, new_val)
+            elif path in inline_version_paths and parent_old is not None and parent_new is not None:
+                if len(old_el) != 0 or len(new_el) != 0 or not old_val or not new_val:
+                    structural_errors.append(f"maven_pom_invalid_inline_version:{'/'.join(path)}")
+                else:
+                    inline_changes.append((parent_old, parent_new, old_val, new_val))
+            else:
+                structural_errors.append(f"maven_pom_unexpected_change:{'/'.join(path)}")
+        old_children = list(old_el)
+        new_children = list(new_el)
+        if len(old_children) != len(new_children):
+            structural_errors.append(f"maven_pom_children_changed:{'/'.join(path)}")
+            return
+        for oc, nc in zip(old_children, new_children):
+            if callable(oc.tag) or callable(nc.tag):
+                if oc.tag != nc.tag or (oc.text or "") != (nc.text or "") or (oc.tail or "") != (nc.tail or ""):
+                    structural_errors.append(f"maven_pom_comment_or_pi_changed:{'/'.join(path)}")
+                continue
+            cname = _strip_maven_ns(oc.tag, ns)
+            if cname is None:
+                structural_errors.append(f"maven_pom_unexpected_namespace:{'/'.join(path)}")
+                return
+            _walk_compare(oc, nc, path + (cname,), old_el, new_el)
+
+    _walk_compare(old_root, new_root, ("project",))
+    if structural_errors:
+        return structural_errors[:5], matched_declared
+
+    # Reject duplicate property definitions in <properties>.
+    seen_props: set[str] = set()
+    for child in old_root:
+        if _strip_maven_ns(child.tag, ns) == "properties":
+            for p_el in child:
+                if callable(p_el.tag):
+                    continue
+                pname = _strip_maven_ns(p_el.tag, ns)
+                if pname is None:
+                    return ["maven_pom_invalid_property_tag"], matched_declared
+                if pname in seen_props:
+                    return [f"maven_pom_duplicate_property:{pname}"], matched_declared
+                seen_props.add(pname)
+
+    # Ensure no changed property is referenced outside dependency/plugin <version> tags
+    # (including element text, tail text, or attribute values).
+    def _check_prop_refs(elem: ET.Element, path: tuple[str, ...]) -> None:
+        if not callable(elem.tag) and changed_props:
+            text = elem.text or ""
+            if "${" in text:
+                refs = set(MAVEN_ANY_PROP_RE.findall(text))
+                if refs & set(changed_props.keys()):
+                    if path not in inline_version_paths or not MAVEN_PROP_REF_RE.fullmatch(text.strip()):
+                        reasons.append(f"maven_pom_property_used_outside_version:{'/'.join(path)}")
+            tail = elem.tail or ""
+            if "${" in tail and (set(MAVEN_ANY_PROP_RE.findall(tail)) & set(changed_props.keys())):
+                reasons.append(f"maven_pom_property_used_in_tail:{'/'.join(path)}")
+            for attr_val in elem.attrib.values():
+                if "${" in attr_val and (set(MAVEN_ANY_PROP_RE.findall(attr_val)) & set(changed_props.keys())):
+                    reasons.append(f"maven_pom_property_used_in_attr:{'/'.join(path)}")
+        for child in elem:
+            if callable(child.tag):
+                continue
+            cname = _strip_maven_ns(child.tag, ns)
+            if cname is not None:
+                _check_prop_refs(child, path + (cname,))
+
+    if changed_props:
+        _check_prop_refs(old_root, ("project",))
+        if reasons:
+            return reasons[:5], matched_declared
+
+    affected_by_coord: dict[str, tuple[str, str]] = {}
+
+    def _record_coord(coord: str, old_v: str, new_v: str) -> None:
+        prev = affected_by_coord.get(coord)
+        if prev is not None and prev != (old_v, new_v):
+            reasons.append(f"maven_pom_conflicting_versions_for_coord:{coord}")
+            return
+        affected_by_coord[coord] = (old_v, new_v)
+
+    # Reject raw-text changes outside approved single-line `<version>` or `<property>` entries.
+    # This closes gaps that ElementTree discards: prolog/epilog comments or PIs, XML declarations,
+    # and raw `xmlns` attribute changes.
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    if len(old_lines) != len(new_lines):
+        return ["maven_pom_line_structure_changed"], matched_declared
+    for line_no, (ol, nl) in enumerate(zip(old_lines, new_lines), start=1):
+        if ol == nl:
+            continue
+        om = MAVEN_SINGLE_TAG_LINE_RE.fullmatch(ol)
+        nm = MAVEN_SINGLE_TAG_LINE_RE.fullmatch(nl)
+        if not om or not nm:
+            return [f"maven_pom_unexpected_line_change:{line_no}"], matched_declared
+        if (
+            om.group("lead") != nm.group("lead")
+            or om.group("trail") != nm.group("trail")
+            or om.group("tag") != nm.group("tag")
+        ):
+            return [f"maven_pom_unexpected_line_change:{line_no}"], matched_declared
+        local_tag = om.group("tag").rsplit(":", 1)[-1]
+        if local_tag != "version" and local_tag not in changed_props:
+            return [f"maven_pom_unexpected_line_change:{line_no}"], matched_declared
+
+    # Collect inline version changes.
+    for parent_old, _parent_new, old_v, new_v in inline_changes:
+        gid = _maven_child_text(parent_old, "groupId", ns)
+        aid = _maven_child_text(parent_old, "artifactId", ns)
+        if not gid or not aid or "${" in gid or "${" in aid:
+            reasons.append("maven_pom_unresolvable_inline_coordinate")
+            continue
+        parent_name = _strip_maven_ns(parent_old.tag, ns)
+        if parent_name == "dependency":
+            scope_val = _maven_child_text(parent_old, "scope", ns)
+            type_val = _maven_child_text(parent_old, "type", ns)
+            if (scope_val and scope_val.lower() == "import") or (type_val and type_val.lower() == "pom"):
+                reasons.append(f"maven_pom_bom_import_requires_review:{gid}:{aid}")
+                continue
+        _record_coord(f"{gid}:{aid}", old_v, new_v)
+
+    # Collect property-driven version changes across dependencies and plugins.
+    referenced_props: set[str] = set()
+    coord_containers = (
+        ("dependencies", "dependency"),
+        ("dependencyManagement", "dependencies", "dependency"),
+        ("build", "plugins", "plugin"),
+        ("build", "pluginManagement", "plugins", "plugin"),
+    )
+
+    def _iter_items(root: ET.Element, chain: tuple[str, ...]) -> list[ET.Element]:
+        current = [root]
+        for seg in chain:
+            nxt: list[ET.Element] = []
+            for node in current:
+                for ch in node:
+                    if not callable(ch.tag) and _strip_maven_ns(ch.tag, ns) == seg:
+                        nxt.append(ch)
+            current = nxt
+        return current
+
+    if changed_props:
+        for chain in coord_containers:
+            for item in _iter_items(old_root, chain):
+                ver_text = _maven_child_text(item, "version", ns)
+                if not ver_text:
+                    continue
+                pm = MAVEN_PROP_REF_RE.fullmatch(ver_text)
+                if not pm:
+                    continue
+                prop_name = pm.group(1)
+                if prop_name not in changed_props:
+                    continue
+                referenced_props.add(prop_name)
+                gid = _maven_child_text(item, "groupId", ns)
+                aid = _maven_child_text(item, "artifactId", ns)
+                if not gid or not aid or "${" in gid or "${" in aid:
+                    reasons.append(f"maven_pom_unresolvable_coordinate_for_property:{prop_name}")
+                    continue
+                if chain[-1] == "dependency":
+                    scope_val = _maven_child_text(item, "scope", ns)
+                    type_val = _maven_child_text(item, "type", ns)
+                    if (scope_val and scope_val.lower() == "import") or (type_val and type_val.lower() == "pom"):
+                        reasons.append(f"maven_pom_bom_import_requires_review:{gid}:{aid}")
+                        continue
+                ov, nv = changed_props[prop_name]
+                _record_coord(f"{gid}:{aid}", ov, nv)
+
+    # Reject cross-classifier or duplicate-coordinate version skew when an inline bump only touched some entries.
+    if inline_changes and affected_by_coord:
+        for chain in coord_containers:
+            for item in _iter_items(old_root, chain):
+                gid = _maven_child_text(item, "groupId", ns)
+                aid = _maven_child_text(item, "artifactId", ns)
+                if not gid or not aid:
+                    continue
+                coord = f"{gid}:{aid}"
+                if coord not in affected_by_coord:
+                    continue
+                if any(parent_old is item for parent_old, _, _, _ in inline_changes):
+                    continue
+                ver_text = _maven_child_text(item, "version", ns)
+                if ver_text and ver_text != affected_by_coord[coord][1]:
+                    if not (
+                        (pm := MAVEN_PROP_REF_RE.fullmatch(ver_text))
+                        and pm.group(1) in changed_props
+                        and changed_props[pm.group(1)][1] == affected_by_coord[coord][1]
+                    ):
+                        reasons.append(f"maven_pom_partial_coordinate_update:{coord}")
+
+    unreferenced_props = sorted(set(changed_props.keys()) - referenced_props)
+    if unreferenced_props:
+        reasons.append(f"maven_pom_unreferenced_property_changed:{','.join(unreferenced_props[:5])}")
+    if not affected_by_coord and not reasons:
+        reasons.append("maven_pom_no_dependency_version_change")
+        return reasons, matched_declared
+
+    declared_by_name: dict[str, list[DependencyChange]] = {}
+    for dep in declared_deps:
+        declared_by_name.setdefault(dep.name, []).append(dep)
+
+    for coord, (old_ver, new_ver) in sorted(affected_by_coord.items()):
+        if any(rx.search(coord) for rx in sensitive_res):
+            reasons.append(f"maven_pom_sensitive_package_changed:{coord}")
+        decls = declared_by_name.get(coord)
+        if not decls:
+            reasons.append(f"maven_pom_undeclared_dependency_changed:{coord}")
+            continue
+        if len(decls) != 1:
+            reasons.append(f"maven_pom_ambiguous_declared_dependency:{coord}")
+            continue
+        decl = decls[0]
+        if decl.version != new_ver:
+            reasons.append(f"maven_pom_version_mismatch:{coord}:declared={decl.version}:actual={new_ver}")
+            continue
+        actual_type, delta_reasons = classify_version_delta(
+            old_ver,
+            new_ver,
+            disallow_zero_major=disallow_zero_major,
+            disallow_prerelease=disallow_prerelease,
+            ecosystem="maven",
+            allow_zero_major_patch=allow_zero_major_patch,
+        )
+        for dr_err in delta_reasons:
+            reasons.append(f"maven_pom_{dr_err}:{coord}@{old_ver}->{new_ver}")
+        if actual_type is None or actual_type not in allowed_update_types:
+            reasons.append(f"maven_pom_disallowed_delta:{coord}:{old_ver}->{new_ver}:{actual_type}")
+        elif actual_type != decl.update_type:
+            reasons.append(
+                f"maven_pom_update_type_mismatch:{coord}:declared={decl.update_type}:actual={actual_type}"
             )
         else:
             matched_declared.add(coord)
@@ -1434,6 +1871,7 @@ class GitHubClient(Protocol):
     def get_tree_entry_sha(
         self, repo: str, commit_sha: str, entry_path: str, *, expected_type: str | None = None
     ) -> str | None: ...
+    def get_crate_version_published_at(self, crate: str, version: str) -> dt.datetime | None: ...
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any: ...
@@ -1481,6 +1919,7 @@ class GhCliClient:
         self._max_retry_sleep_s = max_retry_sleep_s
         self._commit_tree_cache: dict[tuple[str, str], str] = {}
         self._tree_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._crates_io_cache: dict[tuple[str, str], dt.datetime | None] = {}
 
     def _run_api(
         self,
@@ -1705,6 +2144,40 @@ class GhCliClient:
         text = base64.b64decode(blob_resp["content"]).decode("utf-8")
         return entry_mode, blob_sha, text
 
+    def get_crate_version_published_at(self, crate: str, version: str) -> dt.datetime | None:
+        """Return UTC publication timestamp of `crate@version` on crates.io, or None if not found."""
+        if not CRATE_NAME_RE.fullmatch(crate) or not CRATE_VER_RE.fullmatch(version):
+            return None
+        cache_key = (crate, version)
+        if cache_key in self._crates_io_cache:
+            return self._crates_io_cache[cache_key]
+        url = f"{CRATES_IO_API_BASE}/{quote(crate, safe='')}/{quote(version, safe='')}"
+        req = Request(url, headers={"User-Agent": CRATES_IO_USER_AGENT, "Accept": "application/json"})
+        try:
+            with urlopen(req, timeout=self._timeout_s) as resp:
+                raw = resp.read(262_144)
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 404:
+                self._crates_io_cache[cache_key] = None
+                return None
+            raise CratesIoLookupError(f"crates.io HTTP {code} for {crate}@{version}") from exc
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise CratesIoLookupError(f"crates.io lookup failed for {crate}@{version}: {exc}") from exc
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise CratesIoLookupError(f"crates.io invalid JSON for {crate}@{version}") from exc
+        ver_obj = payload.get("version") if isinstance(payload, dict) else None
+        created = ver_obj.get("created_at") if isinstance(ver_obj, dict) else None
+        parsed = _parse_iso_utc(created if isinstance(created, str) else None)
+        if parsed is None or parsed.tzinfo is None:
+            raise CratesIoLookupError(f"crates.io missing/naive created_at for {crate}@{version}")
+        parsed = parsed.astimezone(dt.timezone.utc)
+        self._crates_io_cache[cache_key] = parsed
+        return parsed
+
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any:
@@ -1726,9 +2199,12 @@ def _parse_iso_utc(raw: str | None) -> dt.datetime | None:
     if not raw or not isinstance(raw, str):
         return None
     try:
-        return dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
 
 
 def _check_pr_invariants(
@@ -1990,6 +2466,8 @@ def evaluate_pr(
     files = client.paginate(f"repos/{repo}/pulls/{pr_number}/files")
     matched_declared_deps: set[str] = set()
     inspected_ecosystems_blob = False
+    cooldown_candidates: list[CargoCooldownDrift] = []
+    cooldown_edge_mismatches: list[CargoCooldownEdgeMismatch] = []
 
     if expected_files <= 0 or len(files) != expected_files:
         unknown_reasons.append(f"file_count_mismatch:{len(files)}!={expected_files}")
@@ -2082,6 +2560,9 @@ def evaluate_pr(
                             disallow_zero_major,
                             disallow_prerelease,
                             allow_zero_major_patch=allow_zero_major_patch,
+                            cooldown_candidates=cooldown_candidates,
+                            cooldown_edge_mismatches=cooldown_edge_mismatches,
+                            file_path=fname,
                         )
                         matched_declared_deps.update(matched)
                         for lock_reason in lock_reasons:
@@ -2101,6 +2582,21 @@ def evaluate_pr(
                         matched_declared_deps.update(matched)
                         for grad_reason in grad_reasons:
                             review_reasons.append(f"{fname}:{grad_reason}")
+                    elif eco_name == "maven" and fname == "pom.xml":
+                        inspected_ecosystems_blob = True
+                        maven_reasons, matched = inspect_maven_pom_delta(
+                            old_blob,
+                            new_blob,
+                            parsed_deps,
+                            sensitive_res,
+                            allowed_types,
+                            disallow_zero_major,
+                            disallow_prerelease,
+                            allow_zero_major_patch=allow_zero_major_patch,
+                        )
+                        matched_declared_deps.update(matched)
+                        for maven_reason in maven_reasons:
+                            review_reasons.append(f"{fname}:{maven_reason}")
                     else:
                         review_reasons.append(f"unverified_ecosystem_file:{eco_name}:{fname}")
 
@@ -2278,10 +2774,77 @@ def evaluate_pr(
             ):
                 waiting_reasons.append("verifier_rerun_changed_during_evaluation")
 
+    # 6b. Silence verified Dependabot Cargo cooldown drift (BN-CC12) without bypassing cooldown or merging.
+    # If the ONLY review holds are compatible forward `cargo_lock_version_mismatch` entries whose resolved
+    # crate version was inside the cooldown window when Dependabot opened the commit, wait quietly within
+    # a bounded grace period for Dependabot's next run to supersede the PR with matching metadata.
+    if (
+        eco_name == "cargo"
+        and parsed_deps
+        and not blocked_reasons
+        and not unknown_reasons
+        and not waiting_reasons
+        and review_reasons
+        and cooldown_candidates
+    ):
+        expected_mismatch_reasons = {
+            f"{c.file_path}:cargo_lock_version_mismatch:{c.crate}:declared={c.declared_version}:actual={c.actual_version}"
+            for c in cooldown_candidates
+        }
+        cand_pairs_by_file: dict[str, set[tuple[str, str]]] = {}
+        for c in cooldown_candidates:
+            cand_pairs_by_file.setdefault(c.file_path, set()).add((c.crate, c.actual_version))
+        allowed_edge_reasons = {
+            em.reason
+            for em in cooldown_edge_mismatches
+            if set(em.substitutions).issubset(cand_pairs_by_file.get(em.file_path, set()))
+        }
+        drifted_crates = {c.crate for c in cooldown_candidates}
+        # Refuse silencing if one lockfile matched the declared version while another drifted.
+        mixed_lockfiles = bool(matched_declared_deps & drifted_crates)
+        accounted_declared = matched_declared_deps | drifted_crates
+        if (
+            not mixed_lockfiles
+            and set(review_reasons) == (expected_mismatch_reasons | allowed_edge_reasons)
+            and accounted_declared == {d.name for d in parsed_deps}
+        ):
+            now = now_utc or dt.datetime.now(dt.timezone.utc)
+            pr_head_time = _parse_iso_utc(commit_date) or _parse_iso_utc(pr.get("created_at"))
+            cooldown_days = int(policy.get("cooldown_days", 7))
+            grace_days = int(policy.get("cooldown_supersede_grace_days", 12))
+            if pr_head_time is not None and (now - pr_head_time) < dt.timedelta(days=grace_days):
+                verified_waits: list[str] = []
+                all_cooldown_drift = True
+                for cand in cooldown_candidates:
+                    try:
+                        published_at = client.get_crate_version_published_at(cand.crate, cand.actual_version)
+                    except CratesIoLookupError:
+                        unknown_reasons.append(f"crates_io_lookup_failed:{cand.crate}@{cand.actual_version}")
+                        all_cooldown_drift = False
+                        break
+                    if (
+                        published_at is None
+                        or published_at > pr_head_time + dt.timedelta(minutes=5)
+                        or (pr_head_time - published_at) >= dt.timedelta(days=cooldown_days)
+                        or (now - published_at) >= dt.timedelta(days=cooldown_days + 7)
+                    ):
+                        all_cooldown_drift = False
+                        break
+                    verified_waits.append(
+                        f"waiting_for_cooldown_supersede:{cand.file_path}:{cand.crate}:{cand.declared_version}->{cand.actual_version}"
+                    )
+                if all_cooldown_drift and verified_waits:
+                    waiting_reasons.extend(sorted(set(verified_waits)))
+
     # 7. Persistent age escalation for stuck Unknown/Waiting PRs (including Waiting with review reasons).
-    # Unvetted PRs waiting for upstream cargo-vet audits remain quiet until overdue, and a rerun
-    # newly detected during freshness confirmation waits for the next sweep to age from its run start.
-    non_vet_waiting = [r for r in waiting_reasons if r != "waiting_for_vet"]
+    # Unvetted PRs waiting for upstream cargo-vet audits remain quiet until overdue, cooldown-drift waits
+    # carry their own grace window above, and a rerun newly detected during freshness confirmation waits
+    # for the next sweep to age from its run start.
+    non_vet_waiting = [
+        r
+        for r in waiting_reasons
+        if r != "waiting_for_vet" and not r.startswith("waiting_for_cooldown_supersede:")
+    ]
     active_ci_waiting = [r for r in non_vet_waiting if r.startswith("verifier_run_pending:")]
     not_started_waiting = [r for r in non_vet_waiting if r == "verifier_run_not_started"]
     if not blocked_reasons and (unknown_reasons or active_ci_waiting or not_started_waiting):
@@ -2355,6 +2918,8 @@ def evaluate_pr(
         decision = Decision.WAITING
         if waiting_reasons == ["waiting_for_vet"]:
             next_action = "Wait silently for upstream cargo-vet audits"
+        elif all(r.startswith("waiting_for_cooldown_supersede:") for r in waiting_reasons):
+            next_action = "Wait silently for Dependabot to supersede after cooldown"
         else:
             next_action = "Wait for verification run to complete"
     elif review_reasons:
@@ -2587,7 +3152,7 @@ def apply_decision(
     max_rebases = int(policy["max_rebases_per_pr"])
     rebase_timeout_hours = int(policy.get("rebase_timeout_hours", 12))
 
-    # Sync managed labels to `waiting-for-vet` once CI settles into a quiet vet wait,
+    # Sync managed labels once CI settles into a quiet vet or cooldown-drift wait,
     # reconfirming head and verifier run state to avoid flapping labels during concurrent reruns or rebases.
     if result.decision == Decision.WAITING:
         ci_in_flight = any(
@@ -2600,10 +3165,12 @@ def apply_decision(
             )
             for r in result.reasons
         )
-        desired_wait_labels = {"waiting-for-vet"}
+        is_vet_wait = "waiting_for_vet" in result.reasons
+        is_cooldown_wait = any(r.startswith("waiting_for_cooldown_supersede:") for r in result.reasons)
+        desired_wait_labels = {"waiting-for-vet"} if is_vet_wait else set()
         if (
             allow_triage
-            and "waiting_for_vet" in result.reasons
+            and (is_vet_wait or is_cooldown_wait)
             and not ci_in_flight
             and (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_wait_labels
         ):
@@ -2625,9 +3192,11 @@ def apply_decision(
                     result.head_sha,
                     pr_number,
                 )
+                has_fresh_hold = bool(set(fresh_labels) & HUMAN_HOLD_LABELS)
                 if (
                     fresh_pr.get("state") != "open"
                     or fresh_pr.get("draft")
+                    or has_fresh_hold
                     or fresh_head_sha != result.head_sha
                     or pre_latest is None
                     or int(pre_latest["id"]) != result.verifier_run_id
@@ -2646,7 +3215,7 @@ def apply_decision(
                 )
                 action = (
                     "cleared stale bot labels"
-                    if had_stale and "waiting-for-vet" in existing_managed
+                    if had_stale and (not desired_wait_labels or desired_wait_labels.issubset(existing_managed))
                     else "synced waiting-for-vet label"
                 )
                 return ApplyOutcome(result=dataclasses.replace(result, applied_action=action))

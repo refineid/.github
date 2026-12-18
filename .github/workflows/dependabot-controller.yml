@@ -3,7 +3,7 @@
 name: Dependabot controller
 
 # Central reconciliation, alerting, and guarded auto-merge sweep across the
-# five RefineID repositories. Runs strictly on `main`:
+# six RefineID repositories. Runs strictly on `main`:
 #   1. `plan` runs without credentials/environments to verify unit tests and
 #      emit the validated target repository matrix.
 #   2. `reconcile` runs per repository inside the `main`-only `automerge`
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       repository:
-        description: Single repo name (e.g. core, unix, windows, android, apple) or all
+        description: Single repo name (e.g. core, unix, windows, android, apple, java) or all
         required: false
         default: all
         type: choice
@@ -27,6 +27,7 @@ on:
           - windows
           - android
           - apple
+          - java
       dry_run:
         description: Evaluate without merging, rebasing, or commenting
         required: false
@@ -65,10 +66,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_REPO" = "all" ]; then
-            repos='["core","unix","windows","android","apple"]'
+            repos='["core","unix","windows","android","apple","java"]'
           else
             case "$INPUT_REPO" in
-              core|unix|windows|android|apple)
+              core|unix|windows|android|apple|java)
                 repos="[\"$INPUT_REPO\"]"
                 ;;
               *)
@@ -159,3 +160,40 @@ jobs:
               ;;
           esac
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/dependabot_reconcile.py "${args[@]}"
+
+  report:
+    name: Report a controller failure to the maintainer
+    needs: [plan, reconcile]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      (needs.plan.result == 'failure' || needs.reconcile.result == 'failure') &&
+      (github.event_name == 'schedule' || inputs.dry_run != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: dependabot-controller-report
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update dependabot-controller failure issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAINTAINER: petri-koistinen-refineid
+          PLAN_RESULT: ${{ needs.plan.result }}
+          RECONCILE_RESULT: ${{ needs.reconcile.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body="The central Dependabot controller failed on \`main\` (\`plan=${PLAN_RESULT}\`, \`reconcile=${RECONCILE_RESULT}\`). See the latest run: ${RUN_URL}"
+          gh label create dependabot-controller --description 'The central Dependabot controller workflow failed' --color B60205 --force
+          number="$(gh issue list --label dependabot-controller --state open --json number --jq '.[0].number // empty')"
+          if [ -z "$number" ]; then
+            gh issue create --title 'Dependabot controller failed' --label dependabot-controller --assignee "$MAINTAINER" \
+              --body "$body"
+          else
+            gh issue edit "$number" --body "$body"
+          fi
