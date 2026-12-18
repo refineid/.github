@@ -1,0 +1,55 @@
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+name: dependabot-overdue
+
+# Dependabot opens workflow pin updates for the central controller repository;
+# those changes stay human-reviewed rather than self-merged, and this job names
+# the maintainer on any update still open after the due time.
+on:
+  schedule:
+    - cron: '30 5 * * 0,5,6'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  pull-requests: write
+  issues: write
+
+env:
+  MAINTAINER: petri-koistinen-refineid
+  DUE_DAYS: '14'
+  OPEN_UPDATES_LIMIT: '1000'
+
+jobs:
+  overdue:
+    name: Name the maintainer on overdue dependency updates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Find Dependabot pull requests open past the due time
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create dependency-overdue --description 'A dependency update open past its due time' --color D93F0B --force --repo "$REPO"
+          cutoff=$(date -u -d "-${DUE_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)
+          prs_json=$(gh pr list --repo "$REPO" --author app/dependabot --state open --limit "$OPEN_UPDATES_LIMIT" \
+            --json number,createdAt,labels,url)
+          overdue=$(jq -r --arg cutoff "$cutoff" \
+            '.[] | select(.createdAt < $cutoff) | select(all(.labels[]; .name != "dependency-overdue")) | "\(.number)\t\(.url)"' \
+            <<< "$prs_json")
+          if [ -z "$overdue" ]; then
+            exit 0
+          fi
+          while IFS=$'\t' read -r number url; do
+            [ -n "$number" ] || continue
+            echo "overdue: $url"
+            gh pr edit "$number" --repo "$REPO" --add-assignee "$MAINTAINER"
+            gh pr comment "$number" --repo "$REPO" --body "@${MAINTAINER} this dependency update has been open for more than ${DUE_DAYS} days. Merge it, or close it with the reason."
+            gh pr edit "$number" --repo "$REPO" --add-label dependency-overdue
+          done <<< "$overdue"

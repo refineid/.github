@@ -1,0 +1,13 @@
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: friday
+      time: "03:15"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7

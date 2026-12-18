@@ -8,6 +8,7 @@ import copy
 import dataclasses
 import datetime as dt
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -166,6 +167,7 @@ class FakeClient:
         envelope_sequences: dict[tuple[str, str], list[list[Any]]] | None = None,
         tree_blobs: dict[tuple[str, str, str], Any] | None = None,
         tree_entries: dict[tuple[str, str, str], Any] | None = None,
+        crates_io_published: dict[tuple[str, str], Any] | None = None,
         write_handlers: dict[tuple[str, str], Any] | None = None,
     ) -> None:
         self.json_map = json_map or {}
@@ -176,6 +178,7 @@ class FakeClient:
         self.envelope_sequences = {k: list(v) for k, v in (envelope_sequences or {}).items()}
         self.tree_blobs = tree_blobs or {}
         self.tree_entries = tree_entries or {}
+        self.crates_io_published = crates_io_published or {}
         self.write_handlers = write_handlers or {}
         self.writes: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -236,6 +239,15 @@ class FakeClient:
         if key not in self.tree_entries:
             return None
         val = self.tree_entries[key]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    def get_crate_version_published_at(self, crate: str, version: str) -> dt.datetime | None:
+        key = (crate, version)
+        if key not in self.crates_io_published:
+            return None
+        val = self.crates_io_published[key]
         if isinstance(val, Exception):
             raise val
         return val
@@ -2058,6 +2070,414 @@ jobs:
         )
         self.assertEqual(r_err.decision, dr.Decision.WAITING)
         self.assertIn("vet_store_lookup_failed:RuntimeError", r_err.reasons)
+
+    def test_cargo_cooldown_drift_silencing_and_bounds(self) -> None:
+        policy = _make_test_policy()
+        lock_old = f"""version = 4
+
+[[package]]
+name = "socket2"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{CKSUM_SERDE_OLD}"
+"""
+        lock_new_patch = f"""version = 4
+
+[[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{CKSUM_SERDE_NEW}"
+"""
+        lock_new_minor = f"""version = 4
+
+[[package]]
+name = "socket2"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{CKSUM_SERDE_NEW}"
+"""
+        runs_key = (
+            f"repos/refineid/core/actions/workflows/101/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+
+        def _make_drift_client(
+            lock_new: str,
+            commit_date: str,
+            published: Any,
+            labels: list[str] | None = None,
+            write_handlers: dict[tuple[str, str], Any] | None = None,
+        ) -> tuple[FakeClient, dict[str, Any]]:
+            pr = _make_pr(
+                number=78,
+                branch="dependabot/cargo/socket2-0.6.6",
+                labels=labels or [],
+                updated_at=commit_date,
+            )
+            client = FakeClient(
+                json_map={
+                    f"repos/refineid/core/pulls/78": pr,
+                    f"repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+                    f"repos/refineid/core/git/commits/{MERGE_SHA}": {
+                        "sha": MERGE_SHA,
+                        "parents": [{"sha": MAIN_SHA}, {"sha": HEAD_SHA}],
+                    },
+                },
+                pages={
+                    "repos/refineid/core/pulls/78/commits": [
+                        _make_commit(
+                            msg=_commit_msg("socket2", "0.6.6", "version-update:semver-patch"),
+                            date=commit_date,
+                        )
+                    ],
+                    "repos/refineid/core/pulls/78/files": [
+                        {"filename": "Cargo.lock", "status": "modified", "changes": 4, "sha": BLOB_NEW_SHA}
+                    ],
+                },
+                envelopes={
+                    runs_key: [
+                        {
+                            "id": 910,
+                            "run_number": 10,
+                            "run_attempt": 1,
+                            "event": "pull_request",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_sha": HEAD_SHA,
+                            "head_branch": "dependabot/cargo/socket2-0.6.6",
+                            "head_repository": {"full_name": "refineid/core"},
+                            "pull_requests": [{"number": 78}],
+                            "run_started_at": commit_date,
+                            "created_at": commit_date,
+                            "html_url": "https://github.com/refineid/core/actions/runs/910",
+                        }
+                    ],
+                    ("repos/refineid/core/actions/runs/910/attempts/1/jobs", "jobs"): [
+                        {
+                            "name": "verify-cargo",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [{"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "success"}],
+                        },
+                        {
+                            "name": "verify-vet",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [{"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "success"}],
+                        },
+                    ],
+                },
+                tree_blobs={
+                    ("refineid/core", MAIN_SHA, "Cargo.lock"): ("100644", BLOB_OLD_SHA, lock_old),
+                    ("refineid/core", HEAD_SHA, "Cargo.lock"): ("100644", BLOB_NEW_SHA, lock_new),
+                },
+                crates_io_published={("socket2", "0.6.7"): published},
+                write_handlers=write_handlers,
+            )
+            return client, pr
+
+        # 1. Verified cooldown drift (0.6.7 published 2d before commit, now 4d old) -> silent WAITING, never ELIGIBLE,
+        #    and clears stale dependency-review label without emailing!
+        c1, pr1 = _make_drift_client(
+            lock_new_patch,
+            commit_date="2026-12-11T18:00:00Z",  # 2d before NOW_UTC (2026-12-13 18:00)
+            published=dt.datetime(2026, 12, 9, 18, 0, 0, tzinfo=dt.timezone.utc),  # 2d before commit, 4d before NOW
+            labels=["dependency-review"],
+            write_handlers={("DELETE", "repos/refineid/core/issues/78/labels/dependency-review"): None},
+        )
+        r1 = dr.evaluate_pr(
+            c1, policy, "refineid/core", pr1, MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r1.decision, dr.Decision.WAITING)
+        self.assertIn("waiting_for_cooldown_supersede:socket2:0.6.6->0.6.7", r1.reasons)
+        o1 = dr.apply_decision(c1, policy, r1, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o1.result.applied_action, "cleared stale bot labels")
+        self.assertEqual([(m, p) for m, p, _ in c1.writes], [("DELETE", "repos/refineid/core/issues/78/labels/dependency-review")])
+
+        # 2. Aged past cooldown_supersede_grace_days (commit 13d old) -> escalates to REVIEW!
+        c2, pr2 = _make_drift_client(
+            lock_new_patch,
+            commit_date="2026-11-30T18:00:00Z",
+            published=dt.datetime(2026, 11, 28, 18, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        r2 = dr.evaluate_pr(
+            c2, policy, "refineid/core", pr2, MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r2.decision, dr.Decision.REVIEW)
+        self.assertIn("Cargo.lock:cargo_lock_version_mismatch:socket2:declared=0.6.6:actual=0.6.7", r2.reasons)
+
+        # 3. Actual version published 30d BEFORE commit (not a cooldown drift!) -> immediate REVIEW!
+        c3, pr3 = _make_drift_client(
+            lock_new_patch,
+            commit_date="2026-12-11T18:00:00Z",
+            published=dt.datetime(2026, 11, 10, 18, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        r3 = dr.evaluate_pr(
+            c3, policy, "refineid/core", pr3, MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r3.decision, dr.Decision.REVIEW)
+
+        # 4. Disallowed 0.x minor mismatch (0.6.6 -> 0.7.0) -> immediate REVIEW without silencing!
+        c4, pr4 = _make_drift_client(
+            lock_new_minor,
+            commit_date="2026-12-11T18:00:00Z",
+            published=dt.datetime(2026, 12, 10, 18, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        r4 = dr.evaluate_pr(
+            c4, policy, "refineid/core", pr4, MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r4.decision, dr.Decision.REVIEW)
+
+        # 5. Transient crates.io error -> UNKNOWN on fresh PR, BLOCKED when persistent >= 24h!
+        c5, pr5 = _make_drift_client(
+            lock_new_patch,
+            commit_date="2026-12-13T16:00:00Z",  # 2h old
+            published=dr.CratesIoLookupError("HTTP 503"),
+        )
+        r5 = dr.evaluate_pr(
+            c5, policy, "refineid/core", pr5, MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r5.decision, dr.Decision.UNKNOWN)
+        self.assertIn("crates_io_lookup_failed:socket2@0.6.7", r5.reasons)
+
+        c6, pr6 = _make_drift_client(
+            lock_new_patch,
+            commit_date="2026-12-11T16:00:00Z",  # 50h old -> persistent
+            published=dr.CratesIoLookupError("HTTP 503"),
+        )
+        r6 = dr.evaluate_pr(
+            c6, policy, "refineid/core", pr6, MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r6.decision, dr.Decision.BLOCKED)
+        self.assertIn("crates_io_lookup_failed:socket2@0.6.7", r6.reasons)
+
+    def test_maven_pom_delta_verification_and_denials(self) -> None:
+        policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+        dr.validate_policy(policy)
+        sensitive_res = [re.compile(p) for p in policy["manual_review_package_patterns"]]
+        allowed_types = set(policy["allowed_update_types"])
+        base_pom = """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>fi.refineid</groupId>
+  <artifactId>refineid-signer</artifactId>
+  <version>26.12.17.222</version>
+  <properties>
+    <dss.version>6.2.0</dss.version>
+    <httpcore5.version>5.4.4</httpcore5.version>
+    <bouncycastle.version>1.86.0</bouncycastle.version>
+    <unused.prop>1.0.0</unused.prop>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.apache.httpcomponents.core5</groupId>
+        <artifactId>httpcore5</artifactId>
+        <version>${httpcore5.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.httpcomponents.core5</groupId>
+        <artifactId>httpcore5-h2</artifactId>
+        <version>${httpcore5.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.bouncycastle</groupId>
+        <artifactId>bcprov-jdk18on</artifactId>
+        <version>${bouncycastle.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>eu.europa.ec.joinup.sd-dss</groupId>
+      <artifactId>dss-token</artifactId>
+      <version>${dss.version}</version>
+    </dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <!-- shade plugin -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.6.0</version>
+        <configuration>
+          <mainClass>fi.refineid.signer.ui.Launcher</mainClass>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+"""
+        # 1. Valid property-driven minor bump (updates both httpcore5 and httpcore5-h2)
+        pom_http = base_pom.replace("<httpcore5.version>5.4.4</httpcore5.version>", "<httpcore5.version>5.5.1</httpcore5.version>")
+        r_ok, m_ok = dr.inspect_maven_pom_delta(
+            base_pom,
+            pom_http,
+            [
+                dr.DependencyChange("org.apache.httpcomponents.core5:httpcore5", "5.5.1", "version-update:semver-minor"),
+                dr.DependencyChange("org.apache.httpcomponents.core5:httpcore5-h2", "5.5.1", "version-update:semver-minor"),
+            ],
+            sensitive_res,
+            allowed_types,
+            disallow_zero_major=True,
+            disallow_prerelease=True,
+            allow_zero_major_patch=True,
+        )
+        self.assertEqual(r_ok, [])
+        self.assertEqual(m_ok, {"org.apache.httpcomponents.core5:httpcore5", "org.apache.httpcomponents.core5:httpcore5-h2"})
+
+        # 2. Valid inline plugin patch bump
+        pom_shade = base_pom.replace("<version>3.6.0</version>", "<version>3.6.2</version>")
+        r_pl, m_pl = dr.inspect_maven_pom_delta(
+            base_pom,
+            pom_shade,
+            [dr.DependencyChange("org.apache.maven.plugins:maven-shade-plugin", "3.6.2", "version-update:semver-patch")],
+            sensitive_res,
+            allowed_types,
+            disallow_zero_major=True,
+            disallow_prerelease=True,
+            allow_zero_major_patch=True,
+        )
+        self.assertEqual(r_pl, [])
+        self.assertEqual(m_pl, {"org.apache.maven.plugins:maven-shade-plugin"})
+
+        # 3. Sensitive EU DSS and BouncyCastle bumps are flagged
+        pom_dss = base_pom.replace("<dss.version>6.2.0</dss.version>", "<dss.version>6.5.1</dss.version>")
+        r_dss, _ = dr.inspect_maven_pom_delta(
+            base_pom, pom_dss,
+            [dr.DependencyChange("eu.europa.ec.joinup.sd-dss:dss-token", "6.5.1", "version-update:semver-minor")],
+            sensitive_res, allowed_types, True, True, True,
+        )
+        self.assertTrue(any("maven_pom_sensitive_package_changed:eu.europa.ec.joinup.sd-dss:dss-token" in x for x in r_dss), r_dss)
+
+        # 4. Structural tampering (mainClass edit, comment edit, DOCTYPE, unreferenced property, property in config) ALL rejected
+        pom_main = pom_shade.replace("Launcher</mainClass>", "Evil</mainClass>")
+        r_main, _ = dr.inspect_maven_pom_delta(
+            base_pom, pom_main,
+            [dr.DependencyChange("org.apache.maven.plugins:maven-shade-plugin", "3.6.2", "version-update:semver-patch")],
+            sensitive_res, allowed_types, True, True, True,
+        )
+        self.assertTrue(any("maven_pom_unexpected_change:" in x for x in r_main), r_main)
+
+        pom_comment = pom_shade.replace("<!-- shade plugin -->", "<!-- tampered -->")
+        r_cmt, _ = dr.inspect_maven_pom_delta(
+            base_pom, pom_comment,
+            [dr.DependencyChange("org.apache.maven.plugins:maven-shade-plugin", "3.6.2", "version-update:semver-patch")],
+            sensitive_res, allowed_types, True, True, True,
+        )
+        self.assertTrue(any("maven_pom_comment_or_pi_changed:" in x for x in r_cmt), r_cmt)
+
+        pom_dtd = '<?xml version="1.0"?><!DOCTYPE project [<!ENTITY x "y">]>' + pom_shade.split("?>", 1)[1]
+        r_dtd, _ = dr.inspect_maven_pom_delta(
+            base_pom, pom_dtd,
+            [dr.DependencyChange("org.apache.maven.plugins:maven-shade-plugin", "3.6.2", "version-update:semver-patch")],
+            sensitive_res, allowed_types, True, True, True,
+        )
+        self.assertEqual(r_dtd, ["maven_pom_forbidden_xml_declaration"])
+
+        pom_unref = base_pom.replace("<unused.prop>1.0.0</unused.prop>", "<unused.prop>1.0.1</unused.prop>")
+        r_unref, _ = dr.inspect_maven_pom_delta(
+            base_pom, pom_unref, [], sensitive_res, allowed_types, True, True, True,
+        )
+        self.assertIn("maven_pom_unreferenced_property_changed:unused.prop", r_unref)
+
+        # Property referenced inside <configuration> is rejected even if also used in <version>
+        pom_cfg_old = base_pom.replace("Launcher</mainClass>", "${httpcore5.version}</mainClass>")
+        pom_cfg_new = pom_cfg_old.replace("<httpcore5.version>5.4.4</httpcore5.version>", "<httpcore5.version>5.5.1</httpcore5.version>")
+        r_cfg, _ = dr.inspect_maven_pom_delta(
+            pom_cfg_old, pom_cfg_new,
+            [
+                dr.DependencyChange("org.apache.httpcomponents.core5:httpcore5", "5.5.1", "version-update:semver-minor"),
+                dr.DependencyChange("org.apache.httpcomponents.core5:httpcore5-h2", "5.5.1", "version-update:semver-minor"),
+            ],
+            sensitive_res, allowed_types, True, True, True,
+        )
+        self.assertTrue(any("maven_pom_property_used_outside_version:" in x for x in r_cfg), r_cfg)
+
+        # 5. End-to-end evaluate_pr on refineid/java Maven PR -> ELIGIBLE!
+        java_pr = _make_pr(
+            repo="refineid/java",
+            number=1,
+            branch="dependabot/maven/org.apache.maven.plugins-maven-shade-plugin-3.6.2",
+        )
+        java_runs_key = (
+            f"repos/refineid/java/actions/workflows/301/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+        java_client = FakeClient(
+            json_map={
+                "repos/refineid/java/pulls/1": java_pr,
+                "repos/refineid/java/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+                f"repos/refineid/java/git/commits/{MERGE_SHA}": {
+                    "sha": MERGE_SHA,
+                    "parents": [{"sha": MAIN_SHA}, {"sha": HEAD_SHA}],
+                },
+            },
+            pages={
+                "repos/refineid/java/pulls/1/commits": [
+                    _make_commit(
+                        msg=_commit_msg(
+                            "org.apache.maven.plugins:maven-shade-plugin",
+                            "3.6.2",
+                            "version-update:semver-patch",
+                        )
+                    )
+                ],
+                "repos/refineid/java/pulls/1/files": [
+                    {"filename": "pom.xml", "status": "modified", "changes": 2, "sha": BLOB_NEW_SHA}
+                ],
+            },
+            envelopes={
+                java_runs_key: [
+                    {
+                        "id": 999,
+                        "run_number": 1,
+                        "run_attempt": 1,
+                        "event": "pull_request",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": HEAD_SHA,
+                        "head_branch": "dependabot/maven/org.apache.maven.plugins-maven-shade-plugin-3.6.2",
+                        "head_repository": {"full_name": "refineid/java"},
+                        "pull_requests": [{"number": 1}],
+                        "run_started_at": "2026-12-13T17:30:00Z",
+                        "created_at": "2026-12-13T17:30:00Z",
+                        "html_url": "https://github.com/refineid/java/actions/runs/999",
+                    }
+                ],
+                ("repos/refineid/java/actions/runs/999/attempts/1/jobs", "jobs"): [
+                    {
+                        "name": "verify-maven",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "steps": [{"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "success"}],
+                    }
+                ],
+            },
+            tree_blobs={
+                ("refineid/java", MAIN_SHA, "pom.xml"): ("100644", BLOB_OLD_SHA, base_pom),
+                ("refineid/java", HEAD_SHA, "pom.xml"): ("100644", BLOB_NEW_SHA, pom_shade),
+            },
+        )
+        r_java = dr.evaluate_pr(
+            java_client,
+            policy,
+            "refineid/java",
+            java_pr,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 301},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_java.decision, dr.Decision.ELIGIBLE, r_java.reasons)
 
 
 if __name__ == "__main__":

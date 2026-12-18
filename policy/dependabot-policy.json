@@ -12,6 +12,8 @@
   "max_rebases_per_pr": 3,
   "rebase_timeout_hours": 12,
   "persistent_unknown_hours": 24,
+  "cooldown_days": 7,
+  "cooldown_supersede_grace_days": 12,
   "allowed_update_types": [
     "version-update:semver-patch",
     "version-update:semver-minor"
@@ -67,6 +69,7 @@
     "^x509-",
     "^zeroize$",
     "^org\\.bouncycastle:",
+    "^eu\\.europa\\.ec\\.joinup\\.sd-dss:",
     "^org\\.bitbucket\\.b_c:jose4j$",
     "^com\\.android\\.tools\\.build:",
     "^org\\.jetbrains\\.kotlin",
@@ -236,6 +239,38 @@
           "allowed_workflow_files": [
             ".github/workflows/codeql.yml",
             ".github/workflows/swift.yml",
+            ".github/workflows/dependabot-verify.yml"
+          ],
+          "allowed_workflow_write_permissions": {
+            ".github/workflows/codeql.yml": ["security-events"]
+          },
+          "excluded_workflow_files": [
+            ".github/workflows/dependabot-overdue.yml"
+          ]
+        }
+      }
+    },
+    "refineid/java": {
+      "object_format": "sha256",
+      "default_branch": "main",
+      "allow_triage": true,
+      "allow_automerge": true,
+      "ecosystems": {
+        "maven": {
+          "branch_prefix": "dependabot/maven/",
+          "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
+          "required_jobs": ["verify-maven"],
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "allowed_file_patterns": ["^pom\\.xml$"]
+        },
+        "github_actions": {
+          "branch_prefix": "dependabot/github_actions/",
+          "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
+          "required_jobs": ["verify-actions"],
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "allowed_workflow_files": [
+            ".github/workflows/ci.yml",
+            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-verify.yml"
           ],
           "allowed_workflow_write_permissions": {
