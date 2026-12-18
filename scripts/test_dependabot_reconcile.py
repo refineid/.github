@@ -723,7 +723,6 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
             next_action="Request Dependabot rebase onto current main",
             commit_date="2026-12-13T15:00:00Z",
             existing_labels=("dependency-failed",),
-            existing_assignees=(),
         )
 
         # 1. Partial tracker failure recovery: plain `@dependabot rebase` exists without tracker -> recovers tracker, NO second command!
@@ -914,8 +913,8 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
         o_nt = dr.apply_decision(FakeClient(), pol_notriage, r6, 0, set(), now_utc=NOW_UTC)
         self.assertEqual(o_nt.result.applied_action, "skipped (allow_triage=false)")
 
-        # 3. Spoofed human comment does NOT suppress genuine App alert (asserts actual comment POST!).
-        marker = dr._status_marker(HEAD_SHA, dr.Decision.BLOCKED, r6.reasons)
+        # 3. Spoofed human comment does NOT suppress genuine App alert (asserts actual comment POST, zero assignee writes!).
+        marker = dr._status_marker(HEAD_SHA, dr.Decision.BLOCKED, r6.reasons, r6.deps)
         c_spoof = FakeClient(
             pages={
                 "repos/refineid/android/issues/6/comments": [
@@ -923,7 +922,6 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
                 ]
             },
             write_handlers={
-                ("POST", "repos/refineid/android/issues/6/assignees"): {"assignees": [{"login": policy["maintainer"]}]},
                 ("POST", "repos/refineid/android/issues/6/comments"): {"id": 2},
                 ("POST", "repos/refineid/android/labels"): {},
                 ("POST", "repos/refineid/android/issues/6/labels"): [],
@@ -932,6 +930,7 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
         o_spoof = dr.apply_decision(c_spoof, policy, r6, 0, set(), now_utc=NOW_UTC)
         self.assertEqual(o_spoof.result.applied_action, "alerted maintainer")
         self.assertIn(("POST", "repos/refineid/android/issues/6/comments"), [(m, p) for m, p, _ in c_spoof.writes])
+        self.assertFalse(any(p.endswith("/assignees") for _, p, _ in c_spoof.writes))
 
         # 4. Zero-major, prerelease, and crypto patterns matrix.
         self.assertEqual(dr.classify_version("0.9.7", True, True, ecosystem="cargo"), ["zero_major_version"])
@@ -1045,6 +1044,514 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
         self.assertEqual(status, 429)
         self.assertEqual(headers["retry-after"], "15")
         self.assertIn("rate limit", body)
+
+    def test_codeql_workflow_scoped_security_events_write_and_denials(self) -> None:
+        policy = _make_test_policy()
+
+        # 1. Policy validation denies disallowed write permissions and unlisted/excluded targets.
+        for mutate in (
+            lambda p: p["repositories"]["refineid/core"]["ecosystems"]["github_actions"][
+                "allowed_workflow_write_permissions"
+            ].update({".github/workflows/codeql.yml": ["contents"]}),
+            lambda p: p["repositories"]["refineid/core"]["ecosystems"]["github_actions"][
+                "allowed_workflow_write_permissions"
+            ].update({".github/workflows/dependabot-overdue.yml": ["security-events"]}),
+            lambda p: p["repositories"]["refineid/core"]["ecosystems"]["github_actions"][
+                "allowed_workflow_write_permissions"
+            ].update({".github/workflows/unlisted.yml": ["security-events"]}),
+            lambda p: p["repositories"]["refineid/core"]["ecosystems"]["github_actions"][
+                "allowed_workflow_write_permissions"
+            ].update({".github/workflows/codeql.yml": []}),
+        ):
+            bad = copy.deepcopy(policy)
+            mutate(bad)
+            with self.assertRaises(dr.PolicyValidationError):
+                dr.validate_policy(bad)
+
+        # 2. Grouped CodeQL patch bump with job-level security-events: write is ELIGIBLE and merges cleanly!
+        codeql_old = f"""name: codeql
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '30 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      packages: read
+      actions: read
+      contents: read
+    steps:
+      - uses: github/codeql-action/init@{ACTION_OLD_SHA} # v4.39.5
+      - uses: github/codeql-action/analyze@{ACTION_OLD_SHA} # v4.39.5
+      - uses: github/codeql-action/upload-sarif@{ACTION_OLD_SHA} # v4.39.5
+"""
+        codeql_new = codeql_old.replace(f"{ACTION_OLD_SHA} # v4.39.5", f"{ACTION_NEW_SHA} # v4.39.6")
+        grouped_msg = (
+            "Bump the codeql-action group with 3 updates\n\n"
+            "---\n"
+            "updated-dependencies:\n"
+            "- dependency-name: github/codeql-action/init\n"
+            '  dependency-version: "4.39.6"\n'
+            "  update-type: version-update:semver-patch\n"
+            "- dependency-name: github/codeql-action/analyze\n"
+            '  dependency-version: "4.39.6"\n'
+            "  update-type: version-update:semver-patch\n"
+            "- dependency-name: github/codeql-action/upload-sarif\n"
+            '  dependency-version: "4.39.6"\n'
+            "  update-type: version-update:semver-patch\n"
+            "...\n\n"
+            "Signed-off-by: dependabot[bot] <support@github.com>\n"
+        )
+        pr_codeql = _make_pr(
+            repo="refineid/core",
+            number=75,
+            branch="dependabot/github_actions/codeql-action-abc123",
+            head_sha=HEAD_SHA,
+            base_sha=MAIN_SHA,
+            merge_commit_sha=MERGE_SHA,
+        )
+        run_obj = {
+            "id": 9100,
+            "run_number": 50,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "event": "pull_request",
+            "head_branch": pr_codeql["head"]["ref"],
+            "head_sha": HEAD_SHA,
+            "head_repository": {"full_name": "refineid/core"},
+            "pull_requests": [{"number": 75}],
+            "html_url": "https://github.com/refineid/core/actions/runs/9100",
+        }
+        c_codeql = FakeClient(
+            json_map={
+                "repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+                "repos/refineid/core/pulls/75": pr_codeql,
+                f"repos/refineid/core/git/commits/{MERGE_SHA}": {
+                    "sha": MERGE_SHA,
+                    "parents": [{"sha": MAIN_SHA}, {"sha": HEAD_SHA}],
+                },
+                f"repos/refineid/core/git/commits/{LANDED_SHA}": {
+                    "sha": LANDED_SHA,
+                    "parents": [{"sha": MAIN_SHA}],
+                },
+            },
+            public_json={
+                "repos/github/codeql-action/git/ref/tags/v4.39.5": {
+                    "object": {"type": "tag", "sha": ACTION_TAG_OBJ_SHA}
+                },
+                f"repos/github/codeql-action/git/tags/{ACTION_TAG_OBJ_SHA}": {
+                    "object": {"type": "commit", "sha": ACTION_OLD_SHA}
+                },
+                "repos/github/codeql-action/git/ref/tags/v4.39.6": {
+                    "object": {"type": "commit", "sha": ACTION_NEW_SHA}
+                },
+            },
+            pages={
+                "repos/refineid/core/pulls?state=open&base=main": [pr_codeql],
+                "repos/refineid/core/pulls/75/commits": [_make_commit(msg=grouped_msg)],
+                "repos/refineid/core/pulls/75/files": [
+                    {
+                        "filename": ".github/workflows/codeql.yml",
+                        "status": "modified",
+                        "changes": 6,
+                        "sha": BLOB_NEW_SHA,
+                    }
+                ],
+            },
+            envelopes={
+                ("repos/refineid/core/actions/workflows", "workflows"): [
+                    {"id": 101, "path": ".github/workflows/dependabot-verify.yml", "state": "active"}
+                ],
+                (
+                    f"repos/refineid/core/actions/workflows/101/runs?event=pull_request&head_sha={HEAD_SHA}",
+                    "workflow_runs",
+                ): [run_obj],
+                ("repos/refineid/core/actions/runs/9100/attempts/1/jobs", "jobs"): [
+                    {
+                        "name": "verify-actions",
+                        "conclusion": "success",
+                        "steps": [
+                            {
+                                "name": f"Verify Dependabot pull request on {MERGE_SHA}",
+                                "conclusion": "success",
+                            }
+                        ],
+                    }
+                ],
+            },
+            tree_blobs={
+                ("refineid/core", MAIN_SHA, ".github/workflows/codeql.yml"): (
+                    "100644",
+                    BLOB_OLD_SHA,
+                    codeql_old,
+                ),
+                ("refineid/core", HEAD_SHA, ".github/workflows/codeql.yml"): (
+                    "100644",
+                    BLOB_NEW_SHA,
+                    codeql_new,
+                ),
+            },
+            write_handlers={
+                ("PUT", "repos/refineid/core/pulls/75/merge"): {"merged": True, "sha": LANDED_SHA}
+            },
+        )
+        res_list, errs = dr.reconcile_all(
+            c_codeql, policy, apply=True, only_repos={"refineid/core"}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual(res_list[0].decision, dr.Decision.ELIGIBLE)
+        self.assertEqual(res_list[0].applied_action, f"merged ({LANDED_SHA[:12]})")
+
+        # 3. Denials: top-level security-events: write, job-level contents: write, and non-opted-in workflow.
+        ok_unscoped, err_unscoped, _ = dr.verify_workflow_uses_only_change(codeql_old, codeql_new)
+        self.assertFalse(ok_unscoped)
+        self.assertEqual(err_unscoped, "old_workflow_job_permissions_not_readonly:analyze")
+
+        top_write_old = codeql_old.replace("permissions:\n  contents: read", "permissions:\n  security-events: write")
+        top_write_new = codeql_new.replace("permissions:\n  contents: read", "permissions:\n  security-events: write")
+        ok_top, err_top, _ = dr.verify_workflow_uses_only_change(
+            top_write_old, top_write_new, allowed_job_write_permissions=frozenset({"security-events"})
+        )
+        self.assertFalse(ok_top)
+        self.assertEqual(err_top, "old_workflow_top_permissions_not_readonly")
+
+        contents_write_old = codeql_old.replace("      contents: read", "      contents: write")
+        contents_write_new = codeql_new.replace("      contents: read", "      contents: write")
+        ok_cw, err_cw, _ = dr.verify_workflow_uses_only_change(
+            contents_write_old, contents_write_new, allowed_job_write_permissions=frozenset({"security-events"})
+        )
+        self.assertFalse(ok_cw)
+        self.assertEqual(err_cw, "old_workflow_job_permissions_not_readonly:analyze")
+
+        # Unchanged privileged sibling job in an opted-in workflow MUST be rejected via whole-workflow validation!
+        sibling_job = (
+            "  publish:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "    steps:\n"
+            "      - run: echo publish\n"
+        )
+        ok_sib, err_sib, _ = dr.verify_workflow_uses_only_change(
+            codeql_old + sibling_job,
+            codeql_new + sibling_job,
+            allowed_job_write_permissions=frozenset({"security-events"}),
+        )
+        self.assertFalse(ok_sib)
+        self.assertEqual(err_sib, "old_workflow_job_permissions_not_readonly:publish")
+
+        # Top-level env secret in a read-only multi-job workflow MUST be rejected even when only_jobs is scoped!
+        top_secret_old = READONLY_WF_OLD.replace(
+            "jobs:\n", "env:\n  TOKEN: ${{ secrets.TOP_SECRET }}\njobs:\n"
+        )
+        top_secret_new = READONLY_WF_NEW.replace(
+            "jobs:\n", "env:\n  TOKEN: ${{ secrets.TOP_SECRET }}\njobs:\n"
+        )
+        ok_ts, err_ts, _ = dr.verify_workflow_uses_only_change(top_secret_old, top_secret_new)
+        self.assertFalse(ok_ts)
+        self.assertEqual(err_ts, "old_workflow_references_secrets")
+
+        # Malformed non-string permission value returns False instead of crashing with TypeError.
+        self.assertFalse(dr._is_safe_permissions_map({"contents": ["read"]}))
+
+    def test_alert_dedup_single_email_in_place_patch_and_active_ci_wait(self) -> None:
+        policy = _make_test_policy()
+        dep_v1 = (dr.DependencyChange("getrandom", "0.4.4", "version-update:semver-patch"),)
+        dep_v2 = (dr.DependencyChange("getrandom", "0.4.5", "version-update:semver-patch"),)
+
+        # 1. First Review alert posts a single comment (stripping stale diagnostics, zero assignee writes).
+        res_initial = dr.EvaluationResult(
+            repo="refineid/core",
+            pr_number=69,
+            pr_url="https://github.com/refineid/core/pull/69",
+            ecosystem="cargo",
+            head_sha=HEAD_SHA,
+            decision=dr.Decision.REVIEW,
+            reasons=(
+                "sensitive_package:getrandom",
+                "waiting_for_vet",
+                f"pr_base_behind_main:{MAIN_SHA[:12]}!={OTHER_MAIN_SHA[:12]}",
+                f"stale_base:{MAIN_SHA[:12]}!={OTHER_MAIN_SHA[:12]}",
+            ),
+            next_action="Hold for maintainer review with reason list",
+            deps=dep_v1,
+            existing_labels=(),
+        )
+        c1 = FakeClient(
+            pages={"repos/refineid/core/issues/69/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/69/comments"): {"id": 100},
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/69/labels"): [],
+            },
+        )
+        o1 = dr.apply_decision(c1, policy, res_initial, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o1.result.applied_action, "alerted maintainer")
+        self.assertFalse(any(p.endswith("/assignees") for _, p, _ in c1.writes))
+        posted_body = next(payload["body"] for m, p, payload in c1.writes if m == "POST" and p.endswith("/comments") and payload)
+        self.assertIn("sensitive_package:getrandom", posted_body)
+        self.assertNotIn("pr_base_behind_main", posted_body)
+        self.assertNotIn("stale_base", posted_body)
+
+        # 2. Main advances again -> ZERO writes!
+        c2 = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 100, "user": {"login": policy["app_bot_login"]}, "body": posted_body}
+                ]
+            },
+        )
+        o2 = dr.apply_decision(
+            c2,
+            policy,
+            dataclasses.replace(
+                res_initial,
+                reasons=("sensitive_package:getrandom", "waiting_for_vet", "pr_base_behind_main:1111!=2222"),
+                existing_labels=("dependency-review",),
+            ),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o2.result.applied_action, "labels synced (already alerted)")
+        self.assertEqual(c2.writes, [])
+
+        # 3. Dependabot rebases (HEAD_SHA -> HEAD_SHA_2) with same decision/reasons/deps (and vet clears) -> PATCH in place, no new POST!
+        c3 = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 100, "user": {"login": policy["app_bot_login"]}, "body": posted_body}
+                ]
+            },
+            write_handlers={("PATCH", "repos/refineid/core/issues/comments/100"): {"id": 100}},
+        )
+        o3 = dr.apply_decision(
+            c3,
+            policy,
+            dataclasses.replace(
+                res_initial,
+                head_sha=HEAD_SHA_2,
+                reasons=("sensitive_package:getrandom",),
+                existing_labels=("dependency-review",),
+            ),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o3.result.applied_action, "updated alert comment (no re-ping)")
+        self.assertEqual([(m, p) for m, p, _ in c3.writes], [("PATCH", "repos/refineid/core/issues/comments/100")])
+
+        # 4. Legacy `:reasons=` marker on same (head_sha, decision) PATCHes in place instead of re-pinging!
+        legacy_body = (
+            f"@{policy['maintainer']} Dependabot PR #69 is **Review** at `{HEAD_SHA[:12]}` and will not auto-merge.\n\n"
+            f"Reasons:\n- `zero_major_version:getrandom@0.4.4`\n\n"
+            f"<!-- refineid-automerge-status:head={HEAD_SHA}:decision=Review:reasons=abcdef012345 -->"
+        )
+        c4 = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 101, "user": {"login": policy["app_bot_login"]}, "body": legacy_body}
+                ]
+            },
+            write_handlers={("PATCH", "repos/refineid/core/issues/comments/101"): {"id": 101}},
+        )
+        o4 = dr.apply_decision(
+            c4,
+            policy,
+            dataclasses.replace(res_initial, existing_labels=("dependency-review",)),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o4.result.applied_action, "updated alert comment (no re-ping)")
+        self.assertEqual([(m, p) for m, p, _ in c4.writes], [("PATCH", "repos/refineid/core/issues/comments/101")])
+
+        # 5. Decision escalates Review -> Blocked OR deps change on new head -> DOES POST a new alert!
+        c5 = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 100, "user": {"login": policy["app_bot_login"]}, "body": posted_body}
+                ]
+            },
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/69/comments"): {"id": 102},
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/69/labels"): [],
+                ("DELETE", "repos/refineid/core/issues/69/labels/dependency-review"): None,
+            },
+        )
+        o5 = dr.apply_decision(
+            c5,
+            policy,
+            dataclasses.replace(
+                res_initial,
+                decision=dr.Decision.BLOCKED,
+                reasons=("verifier_run_failure", "sensitive_package:getrandom"),
+                existing_labels=("dependency-review",),
+            ),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o5.result.applied_action, "alerted maintainer")
+        self.assertIn(("POST", "repos/refineid/core/issues/69/comments"), [(m, p) for m, p, _ in c5.writes])
+
+        c6 = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 100, "user": {"login": policy["app_bot_login"]}, "body": posted_body}
+                ]
+            },
+            write_handlers={("POST", "repos/refineid/core/issues/69/comments"): {"id": 103}},
+        )
+        o6 = dr.apply_decision(
+            c6,
+            policy,
+            dataclasses.replace(
+                res_initial,
+                head_sha=HEAD_SHA_2,
+                deps=dep_v2,
+                existing_labels=("dependency-review",),
+            ),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o6.result.applied_action, "alerted maintainer")
+        self.assertEqual([(m, p) for m, p, _ in c6.writes], [("POST", "repos/refineid/core/issues/69/comments")])
+
+        # 6. Grouped dependency addition on a new head DOES POST a new alert, and BLOCKED -> REVIEW on same head DOES POST!
+        dep_added = dep_v1 + (dr.DependencyChange("r-efi", "5.2.0", "version-update:semver-minor"),)
+        c6b = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 100, "user": {"login": policy["app_bot_login"]}, "body": posted_body}
+                ]
+            },
+            write_handlers={("POST", "repos/refineid/core/issues/69/comments"): {"id": 104}},
+        )
+        o6b = dr.apply_decision(
+            c6b,
+            policy,
+            dataclasses.replace(res_initial, head_sha=HEAD_SHA_2, deps=dep_added, existing_labels=("dependency-review",)),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o6b.result.applied_action, "alerted maintainer")
+        self.assertEqual([(m, p) for m, p, _ in c6b.writes], [("POST", "repos/refineid/core/issues/69/comments")])
+
+        blocked_body = (
+            f"@{policy['maintainer']} Dependabot PR #69 is **Blocked** at `{HEAD_SHA[:12]}` and will not auto-merge.\n\n\n"
+            f"Reasons:\n- `verifier_run_failure`\n\n"
+            f"{dr._status_marker(HEAD_SHA, dr.Decision.BLOCKED, ('verifier_run_failure',), dep_v1)}"
+        )
+        c6c = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 105, "user": {"login": policy["app_bot_login"]}, "body": blocked_body}
+                ]
+            },
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/69/comments"): {"id": 106},
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/69/labels"): [],
+                ("DELETE", "repos/refineid/core/issues/69/labels/dependency-failed"): None,
+            },
+        )
+        o6c = dr.apply_decision(
+            c6c,
+            policy,
+            dataclasses.replace(res_initial, existing_labels=("dependency-failed",)),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o6c.result.applied_action, "alerted maintainer")
+        self.assertIn(("POST", "repos/refineid/core/issues/69/comments"), [(m, p) for m, p, _ in c6c.writes])
+
+        # 7. Persistent BLOCKED alert across 24h -> 25h -> 26h causes ZERO repeated PATCH churn!
+        res_p24 = dataclasses.replace(
+            res_initial,
+            decision=dr.Decision.BLOCKED,
+            reasons=("persistent_pending_state:24h", "verifier_run_pending:in_progress"),
+            existing_labels=("dependency-failed",),
+        )
+        c_p24 = FakeClient(
+            pages={"repos/refineid/core/issues/69/comments": []},
+            write_handlers={("POST", "repos/refineid/core/issues/69/comments"): {"id": 110}},
+        )
+        o_p24 = dr.apply_decision(c_p24, policy, res_p24, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_p24.result.applied_action, "alerted maintainer")
+        p24_body = (c_p24.writes[0][2] or {})["body"]
+        self.assertIn("`persistent_pending_state`", p24_body)
+        self.assertNotIn("24h", p24_body)
+
+        c_p26 = FakeClient(
+            pages={
+                "repos/refineid/core/issues/69/comments": [
+                    {"id": 110, "user": {"login": policy["app_bot_login"]}, "body": p24_body}
+                ]
+            },
+        )
+        o_p26 = dr.apply_decision(
+            c_p26,
+            policy,
+            dataclasses.replace(res_p24, reasons=("persistent_pending_state:26h", "verifier_run_pending:queued")),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o_p26.result.applied_action, "labels synced (already alerted)")
+        self.assertEqual(c_p26.writes, [])
+
+        # 8. Active CI run uses run_started_at (not PR updated_at) and preserves review label without flapping!
+        old_pr_ts = (NOW_UTC - dt.timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_run_ts = (NOW_UTC - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c_wait, pr_wait = _make_cargo_eligible_client(pr=_make_pr(labels=["hold", "dependency-review"], updated_at=old_pr_ts))
+        runs_key = (f"repos/refineid/core/actions/workflows/101/runs?event=pull_request&head_sha={HEAD_SHA}", "workflow_runs")
+        c_wait.envelopes[runs_key][0].update(
+            {"status": "in_progress", "conclusion": None, "run_started_at": fresh_run_ts}
+        )
+        r_wait = dr.evaluate_pr(
+            c_wait, policy, "refineid/core", pr_wait, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_wait.decision, dr.Decision.WAITING)
+        self.assertIn("verifier_run_pending:in_progress", r_wait.reasons)
+        self.assertIn("human_hold_label:hold", r_wait.reasons)
+        o_wait = dr.apply_decision(c_wait, policy, r_wait, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(c_wait.writes, [])
+        self.assertIsNone(o_wait.result.applied_action)
+
+        # Stuck verifier run (72h old run_started_at) DOES escalate even if PR updated_at is 5 minutes ago
+        # and even when mergeable is also null (unknown_reasons non-empty)!
+        stuck_run_ts = (NOW_UTC - dt.timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c_stuck_ci, pr_stuck_ci = _make_cargo_eligible_client(
+            pr=_make_pr(labels=["hold"], mergeable=None, updated_at=fresh_run_ts)
+        )
+        c_stuck_ci.envelopes[runs_key][0].update(
+            {"status": "in_progress", "conclusion": None, "run_started_at": stuck_run_ts}
+        )
+        r_stuck_ci = dr.evaluate_pr(
+            c_stuck_ci, policy, "refineid/core", pr_stuck_ci, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_stuck_ci.decision, dr.Decision.BLOCKED)
+        self.assertIn("persistent_pending_state:72h", r_stuck_ci.reasons)
+
+        # Normalized verifier_run_pending is excluded from _alert_key so clearing pending across a rebase does not re-ping.
+        self.assertEqual(
+            dr._alert_key(dr.Decision.BLOCKED, ("merge_conflict", "verifier_run_pending:queued"), dep_v1),
+            dr._alert_key(dr.Decision.BLOCKED, ("merge_conflict",), dep_v1),
+        )
 
 
 if __name__ == "__main__":
