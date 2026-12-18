@@ -165,6 +165,7 @@ class FakeClient:
         envelopes: dict[tuple[str, str], list[Any]] | None = None,
         envelope_sequences: dict[tuple[str, str], list[list[Any]]] | None = None,
         tree_blobs: dict[tuple[str, str, str], Any] | None = None,
+        tree_entries: dict[tuple[str, str, str], Any] | None = None,
         write_handlers: dict[tuple[str, str], Any] | None = None,
     ) -> None:
         self.json_map = json_map or {}
@@ -174,6 +175,7 @@ class FakeClient:
         self.envelopes = envelopes or {}
         self.envelope_sequences = {k: list(v) for k, v in (envelope_sequences or {}).items()}
         self.tree_blobs = tree_blobs or {}
+        self.tree_entries = tree_entries or {}
         self.write_handlers = write_handlers or {}
         self.writes: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -222,6 +224,18 @@ class FakeClient:
         if key not in self.tree_blobs:
             raise AssertionError(f"Unexpected get_tree_blob_text {key}")
         val = self.tree_blobs[key]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    def get_tree_entry_sha(
+        self, repo: str, commit_sha: str, entry_path: str, *, expected_type: str | None = None
+    ) -> str | None:
+        del expected_type
+        key = (repo, commit_sha, entry_path)
+        if key not in self.tree_entries:
+            return None
+        val = self.tree_entries[key]
         if isinstance(val, Exception):
             raise val
         return val
@@ -1886,6 +1900,164 @@ jobs:
         )
         self.assertEqual(r_mid_rerun.decision, dr.Decision.WAITING)
         self.assertEqual(r_mid_rerun.reasons, ("verifier_rerun_changed_during_evaluation",))
+
+    def test_vet_store_refresh_triggers_bounded_rebase_and_manages_waiting_for_vet_label(self) -> None:
+        policy = _make_test_policy()
+        jobs_key = ("repos/refineid/core/actions/runs/9001/attempts/1/jobs", "jobs")
+        runs_key = (
+            f"repos/refineid/core/actions/workflows/101/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+        vet_tree_old = "1" * 64
+        vet_tree_new = "2" * 64
+
+        def _make_unvetted_client(labels: list[str] | None = None, **kwargs: Any) -> tuple[FakeClient, dict[str, Any]]:
+            c, p = _make_cargo_eligible_client(pr=_make_pr(labels=labels or [], base_sha=MAIN_SHA), **kwargs)
+            c.envelopes[jobs_key][1]["steps"] = [
+                {"name": "Run cargo-vet", "conclusion": "success"},
+                {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+            ]
+            return c, p
+
+        # 1. Brand-new unvetted PR with no labels -> controller adds `waiting-for-vet` silently (zero comments).
+        c_new, pr_new = _make_unvetted_client(
+            labels=[],
+            write_handlers={
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/10/labels"): [],
+            },
+        )
+        r_new = dr.evaluate_pr(
+            c_new, policy, "refineid/core", pr_new, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_new.decision, dr.Decision.WAITING)
+        o_new = dr.apply_decision(c_new, policy, r_new, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_new.result.applied_action, "synced waiting-for-vet label")
+        self.assertFalse(any(p.endswith("/comments") for _, p, _ in c_new.writes))
+        self.assertIn(
+            ("POST", "repos/refineid/core/issues/10/labels", {"labels": ["waiting-for-vet"]}),
+            c_new.writes,
+        )
+
+        # 2. Main moves on an unrelated commit (same `supply-chain` tree SHA) -> stays silent WAITING (no rebase!).
+        c_same, pr_same = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_same.tree_entries[("refineid/core", MAIN_SHA, "supply-chain")] = vet_tree_old
+        c_same.tree_entries[("refineid/core", OTHER_MAIN_SHA, "supply-chain")] = vet_tree_old
+        r_same = dr.evaluate_pr(
+            c_same, policy, "refineid/core", pr_same, OTHER_MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_same.decision, dr.Decision.WAITING)
+        o_same = dr.apply_decision(c_same, policy, r_same, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(c_same.writes, [])
+        self.assertIsNone(o_same.result.applied_action)
+
+        # 3. `supply-chain` tree SHA changes on main (refresh-vet-imports landed) -> STALE -> posts `@dependabot rebase`
+        #    while preserving `waiting-for-vet` and clearing stale `dependency-review`!
+        c_upd, pr_upd = _make_unvetted_client(
+            labels=["waiting-for-vet", "dependency-review"],
+            write_handlers={
+                ("DELETE", "repos/refineid/core/issues/10/labels/dependency-review"): None,
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 500},
+            },
+        )
+        c_upd.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
+        c_upd.pages["repos/refineid/core/issues/10/comments"] = []
+        c_upd.tree_entries[("refineid/core", MAIN_SHA, "supply-chain")] = vet_tree_old
+        c_upd.tree_entries[("refineid/core", OTHER_MAIN_SHA, "supply-chain")] = vet_tree_new
+        r_upd = dr.evaluate_pr(
+            c_upd, policy, "refineid/core", pr_upd, OTHER_MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_upd.decision, dr.Decision.STALE)
+        self.assertIn("waiting_for_vet", r_upd.reasons)
+        self.assertTrue(any(r.startswith("vet_store_updated_on_main:") for r in r_upd.reasons))
+        o_upd = dr.apply_decision(c_upd, policy, r_upd, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_upd.result.applied_action, "posted @dependabot rebase")
+        self.assertIn(("DELETE", "repos/refineid/core/issues/10/labels/dependency-review"), [(m, p) for m, p, _ in c_upd.writes])
+        self.assertIn(("POST", "repos/refineid/core/issues/10/comments", {"body": "@dependabot rebase"}), c_upd.writes)
+        self.assertFalse(any(p.endswith("/waiting-for-vet") for _, p, _ in c_upd.writes))
+
+        # 4. Vet-refresh rebase hitting max_rebases stays quiet WAITING instead of escalating to BLOCKED!
+        c_lim, _ = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_lim.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
+        c_lim.pages["repos/refineid/core/issues/10/comments"] = [
+            {"id": 1, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-01T00:00:00Z"},
+            {"id": 2, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-08T00:00:00Z"},
+            {"id": 3, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-10T00:00:00Z"},
+            {
+                "id": 4,
+                "user": {"login": policy["app_bot_login"]},
+                "body": 'Dependabot rebase tracking: 3 request(s) issued.\n\n<!-- refineid-automerge-rebase-state:{"requests":[{"at":"2026-12-01T00:00:00Z","head":"' + ("1" * 64) + '"},{"at":"2026-12-08T00:00:00Z","head":"' + ("2" * 64) + '"},{"at":"2026-12-10T00:00:00Z","head":"' + ("3" * 64) + '"}]} -->',
+            },
+        ]
+        o_lim = dr.apply_decision(
+            c_lim, policy, dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",)), 0, set(), now_utc=NOW_UTC
+        )
+        self.assertEqual(o_lim.result.decision, dr.Decision.WAITING)
+        self.assertEqual(o_lim.result.applied_action, "vet-refresh rebase budget reached (waiting silently)")
+        self.assertEqual(c_lim.writes, [])
+
+        # 4b. Expired same-head vet-refresh rebase stays silent WAITING instead of escalating to BLOCKED!
+        c_exp, _ = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_exp.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
+        c_exp.pages["repos/refineid/core/issues/10/comments"] = [
+            {"id": 10, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-01T00:00:00Z"},
+            {
+                "id": 11,
+                "user": {"login": policy["app_bot_login"]},
+                "body": 'Dependabot rebase tracking: 1 request(s) issued.\n\n<!-- refineid-automerge-rebase-state:{"requests":[{"at":"2026-12-01T00:00:00Z","head":"' + HEAD_SHA + '"}]} -->',
+            },
+        ]
+        o_exp = dr.apply_decision(
+            c_exp, policy, dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",)), 0, set(), now_utc=NOW_UTC
+        )
+        self.assertEqual(o_exp.result.decision, dr.Decision.WAITING)
+        self.assertEqual(o_exp.result.applied_action, "rebase already requested for head")
+        self.assertEqual(c_exp.writes, [])
+
+        # 5. Human hold added before vet-refresh rebase aborts silently as WAITING (zero Review alert email!).
+        c_hold, _ = _make_unvetted_client(labels=["waiting-for-vet", "hold"])
+        c_hold.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
+        o_hold = dr.apply_decision(
+            c_hold, policy, dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",)), 0, set(), now_utc=NOW_UTC
+        )
+        self.assertEqual(o_hold.result.decision, dr.Decision.WAITING)
+        self.assertEqual(o_hold.result.applied_action, "aborted vet-refresh rebase (human hold added)")
+        self.assertEqual(c_hold.writes, [])
+
+        # 6. Concurrent verifier rerun aborts vet-refresh rebase cleanly.
+        c_rer, _ = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_rer.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
+        c_rer.envelopes[runs_key][0].update({"run_attempt": 2, "status": "in_progress", "conclusion": None})
+        o_rer = dr.apply_decision(
+            c_rer, policy, dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",)), 0, set(), now_utc=NOW_UTC
+        )
+        self.assertEqual(o_rer.result.decision, dr.Decision.WAITING)
+        self.assertEqual(o_rer.result.applied_action, "aborted vet-refresh rebase (verifier rerun active)")
+        self.assertEqual(c_rer.writes, [])
+
+        # 7. RateLimitError during supply-chain tree lookup propagates; other lookup errors record a diagnostic
+        #    while keeping the PR quietly in WAITING.
+        c_rl, pr_rl = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_rl.tree_entries[("refineid/core", MAIN_SHA, "supply-chain")] = dr.RateLimitError(
+            "GET", "trees", 429, "rate limit"
+        )
+        with self.assertRaises(dr.RateLimitError):
+            dr.evaluate_pr(
+                c_rl, policy, "refineid/core", pr_rl, OTHER_MAIN_SHA,
+                {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+            )
+
+        c_err, pr_err = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_err.tree_entries[("refineid/core", MAIN_SHA, "supply-chain")] = RuntimeError("not a directory")
+        r_err = dr.evaluate_pr(
+            c_err, policy, "refineid/core", pr_err, OTHER_MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_err.decision, dr.Decision.WAITING)
+        self.assertIn("vet_store_lookup_failed:RuntimeError", r_err.reasons)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,7 @@ STALE_DIAGNOSTIC_PREFIXES = (
     "pr_base_behind_main:",
     "pr_commit_parent_behind_main:",
     "stale_base:",
+    "vet_store_updated_on_main:",
 )
 STALE_DIAGNOSTIC_EXACT = frozenset({"checked_merge_sha_differs_from_pr_merge_commit"})
 VOLATILE_ALERT_ONLY_EXACT = frozenset({"waiting_for_vet", "verifier_run_pending"})
@@ -100,6 +101,10 @@ LABEL_SPECS: dict[str, tuple[str, str]] = {
     "dependency-failed": ("B60205", "Dependabot update failed verification or has merge conflicts"),
     "dependency-major": ("D93F0B", "Major dependency update held for maintainer review"),
     "dependency-review": ("FBCA04", "Dependabot update requires maintainer review"),
+    "waiting-for-vet": (
+        "BFD4F2",
+        "Dependabot update passed build checks and is waiting for upstream cargo-vet audits",
+    ),
 }
 MANAGED_BOT_LABELS = frozenset(LABEL_SPECS.keys())
 
@@ -1426,6 +1431,9 @@ class GitHubClient(Protocol):
     def paginate(self, path: str, max_pages: int = 20) -> list[Any]: ...
     def paginate_envelope(self, path: str, key: str, max_pages: int = 20) -> list[Any]: ...
     def get_tree_blob_text(self, repo: str, commit_sha: str, file_path: str) -> tuple[str, str, str]: ...
+    def get_tree_entry_sha(
+        self, repo: str, commit_sha: str, entry_path: str, *, expected_type: str | None = None
+    ) -> str | None: ...
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any: ...
@@ -1471,6 +1479,7 @@ class GhCliClient:
         self._timeout_s = timeout_s
         self._max_get_retries = max_get_retries
         self._max_retry_sleep_s = max_retry_sleep_s
+        self._commit_tree_cache: dict[tuple[str, str], str] = {}
         self._tree_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     def _run_api(
@@ -1621,15 +1630,19 @@ class GhCliClient:
             )
         return items
 
-    def get_tree_blob_text(self, repo: str, commit_sha: str, file_path: str) -> tuple[str, str, str]:
-        """Walk Git trees directly (never following symlinks) and return `(mode, blob_sha, text)`."""
-        parts = [p for p in file_path.split("/") if p]
+    def _resolve_tree_entry(self, repo: str, commit_sha: str, entry_path: str) -> dict[str, Any] | None:
+        """Walk Git trees directly (never following symlinks) and return the final tree entry, or None if absent."""
+        parts = [p for p in entry_path.split("/") if p]
         if not parts or any(p in (".", "..") for p in parts):
-            raise RuntimeError(f"Unsafe file path for Git tree lookup: {file_path!r}")
-        commit_obj = self.get_json(f"repos/{repo}/git/commits/{commit_sha}")
-        tree_sha = str((commit_obj.get("tree") or {}).get("sha", ""))
+            raise RuntimeError(f"Unsafe file path for Git tree lookup: {entry_path!r}")
+        commit_key = (repo, commit_sha)
+        tree_sha = self._commit_tree_cache.get(commit_key)
         if not tree_sha:
-            raise RuntimeError(f"Commit {repo}@{commit_sha} missing tree SHA")
+            commit_obj = self.get_json(f"repos/{repo}/git/commits/{commit_sha}")
+            tree_sha = str((commit_obj.get("tree") or {}).get("sha", ""))
+            if not tree_sha:
+                raise RuntimeError(f"Commit {repo}@{commit_sha} missing tree SHA")
+            self._commit_tree_cache[commit_key] = tree_sha
 
         for idx, segment in enumerate(parts):
             cache_key = (repo, tree_sha)
@@ -1643,31 +1656,54 @@ class GhCliClient:
 
             match = next((e for e in entries if e.get("path") == segment), None)
             if match is None:
-                raise RuntimeError(f"Path {file_path!r} not found in {repo}@{commit_sha}")
-            is_last = idx == len(parts) - 1
-            if not is_last:
+                return None
+            if idx < len(parts) - 1:
                 if match.get("type") != "tree":
                     raise RuntimeError(
-                        f"Non-directory segment {segment!r} ({match.get('type')}) in {repo}:{file_path}@{commit_sha}"
+                        f"Non-directory segment {segment!r} ({match.get('type')}) in {repo}:{entry_path}@{commit_sha}"
                     )
                 tree_sha = str(match.get("sha", ""))
                 continue
+            return match
+        return None
 
-            entry_type = str(match.get("type", ""))
-            entry_mode = str(match.get("mode", ""))
-            blob_sha = str(match.get("sha", ""))
-            if entry_type != "blob" or entry_mode != "100644":
-                raise RuntimeError(
-                    f"Disallowed Git tree entry for {repo}:{file_path}@{commit_sha}: "
-                    f"type={entry_type!r} mode={entry_mode!r}"
-                )
-            blob_resp = self.get_json(f"repos/{repo}/git/blobs/{blob_sha}")
-            if not isinstance(blob_resp, dict) or blob_resp.get("encoding") != "base64":
-                raise RuntimeError(f"Unexpected Git blob payload for {repo}@{blob_sha}")
-            text = base64.b64decode(blob_resp["content"]).decode("utf-8")
-            return entry_mode, blob_sha, text
+    def get_tree_entry_sha(
+        self, repo: str, commit_sha: str, entry_path: str, *, expected_type: str | None = None
+    ) -> str | None:
+        """Return the Git tree or blob SHA for `entry_path` at `commit_sha`, or None if absent."""
+        match = self._resolve_tree_entry(repo, commit_sha, entry_path)
+        if match is None:
+            return None
+        if expected_type == "tree" and (match.get("type") != "tree" or match.get("mode") != "040000"):
+            raise RuntimeError(
+                f"Expected directory tree for {repo}:{entry_path}@{commit_sha}, "
+                f"got type={match.get('type')!r} mode={match.get('mode')!r}"
+            )
+        if expected_type is not None and match.get("type") != expected_type:
+            raise RuntimeError(
+                f"Expected {expected_type!r} for {repo}:{entry_path}@{commit_sha}, got {match.get('type')!r}"
+            )
+        sha = str(match.get("sha", ""))
+        return sha or None
 
-        raise RuntimeError(f"Failed to resolve Git blob for {repo}:{file_path}@{commit_sha}")
+    def get_tree_blob_text(self, repo: str, commit_sha: str, file_path: str) -> tuple[str, str, str]:
+        """Walk Git trees directly (never following symlinks) and return `(mode, blob_sha, text)`."""
+        match = self._resolve_tree_entry(repo, commit_sha, file_path)
+        if match is None:
+            raise RuntimeError(f"Path {file_path!r} not found in {repo}@{commit_sha}")
+        entry_type = str(match.get("type", ""))
+        entry_mode = str(match.get("mode", ""))
+        blob_sha = str(match.get("sha", ""))
+        if entry_type != "blob" or entry_mode != "100644":
+            raise RuntimeError(
+                f"Disallowed Git tree entry for {repo}:{file_path}@{commit_sha}: "
+                f"type={entry_type!r} mode={entry_mode!r}"
+            )
+        blob_resp = self.get_json(f"repos/{repo}/git/blobs/{blob_sha}")
+        if not isinstance(blob_resp, dict) or blob_resp.get("encoding") != "base64":
+            raise RuntimeError(f"Unexpected Git blob payload for {repo}@{blob_sha}")
+        text = base64.b64decode(blob_resp["content"]).decode("utf-8")
+        return entry_mode, blob_sha, text
 
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -2273,6 +2309,36 @@ def evaluate_pr(
             if max_age >= persistent_hours:
                 blocked_reasons.append(f"persistent_pending_state:{int(max_age)}h")
 
+    # 7b. If a waiting_for_vet PR ran against an older supply-chain/ tree on main, request a rebase
+    # so Dependabot re-runs verify-vet against the refreshed imports.lock / audits.toml.
+    vet_refresh_needed = False
+    has_human_hold = any(r.startswith("human_hold_label:") for r in review_reasons)
+    if (
+        not blocked_reasons
+        and not unknown_reasons
+        and not has_human_hold
+        and waiting_reasons == ["waiting_for_vet"]
+        and checked_base_sha is not None
+        and checked_base_sha != live_main_sha
+    ):
+        try:
+            old_vet_sha = client.get_tree_entry_sha(
+                repo, checked_base_sha, "supply-chain", expected_type="tree"
+            )
+            new_vet_sha = client.get_tree_entry_sha(
+                repo, live_main_sha, "supply-chain", expected_type="tree"
+            )
+        except RateLimitError:
+            raise
+        except Exception as exc:
+            stale_reasons.append(f"vet_store_lookup_failed:{type(exc).__name__}")
+            old_vet_sha, new_vet_sha = None, None
+        if new_vet_sha is not None and old_vet_sha != new_vet_sha:
+            vet_refresh_needed = True
+            stale_reasons.append(
+                f"vet_store_updated_on_main:{(old_vet_sha or 'none')[:12]}!={new_vet_sha[:12]}"
+            )
+
     # 8. Combine ALL observations: definite Blocked outranks Unknown (`mergeable: null`),
     # and pending verification or upstream cargo-vet waits settle before sending a Review alert.
     all_reasons = tuple(blocked_reasons + unknown_reasons + review_reasons + waiting_reasons + stale_reasons)
@@ -2282,6 +2348,9 @@ def evaluate_pr(
     elif unknown_reasons:
         decision = Decision.UNKNOWN
         next_action = "Retry bounded snapshot read; alert if persistent"
+    elif vet_refresh_needed:
+        decision = Decision.STALE
+        next_action = "Request Dependabot rebase to re-check updated cargo-vet store"
     elif waiting_reasons:
         decision = Decision.WAITING
         if waiting_reasons == ["waiting_for_vet"]:
@@ -2397,6 +2466,7 @@ def _canonical_alert_reason(reason: str) -> str:
         "pr_base_behind_main:",
         "pr_commit_parent_behind_main:",
         "stale_base:",
+        "vet_store_updated_on_main:",
         "persistent_pending_state:",
         "rebase_stalled:",
         "verifier_run_pending:",
@@ -2517,7 +2587,7 @@ def apply_decision(
     max_rebases = int(policy["max_rebases_per_pr"])
     rebase_timeout_hours = int(policy.get("rebase_timeout_hours", 12))
 
-    # Clear stale managed failure/review labels once CI settles into a quiet wait (waiting_for_vet),
+    # Sync managed labels to `waiting-for-vet` once CI settles into a quiet vet wait,
     # reconfirming head and verifier run state to avoid flapping labels during concurrent reruns or rebases.
     if result.decision == Decision.WAITING:
         ci_in_flight = any(
@@ -2530,11 +2600,12 @@ def apply_decision(
             )
             for r in result.reasons
         )
+        desired_wait_labels = {"waiting-for-vet"}
         if (
             allow_triage
             and "waiting_for_vet" in result.reasons
             and not ci_in_flight
-            and (set(result.existing_labels) & MANAGED_BOT_LABELS)
+            and (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_wait_labels
         ):
             still_settled = True
             if result.verifier_workflow_id is not None and result.verifier_run_id is not None:
@@ -2567,9 +2638,18 @@ def apply_decision(
                     still_settled = False
                 else:
                     result = dataclasses.replace(result, existing_labels=fresh_labels)
-            if still_settled and (set(result.existing_labels) & MANAGED_BOT_LABELS):
-                _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
-                return ApplyOutcome(result=dataclasses.replace(result, applied_action="cleared stale bot labels"))
+            existing_managed = set(result.existing_labels) & MANAGED_BOT_LABELS
+            if still_settled and existing_managed != desired_wait_labels:
+                had_stale = bool(existing_managed - desired_wait_labels)
+                _sync_bot_labels(
+                    client, repo, pr_number, result.existing_labels, desired_wait_labels, ensured_labels
+                )
+                action = (
+                    "cleared stale bot labels"
+                    if had_stale and "waiting-for-vet" in existing_managed
+                    else "synced waiting-for-vet label"
+                )
+                return ApplyOutcome(result=dataclasses.replace(result, applied_action=action))
         return ApplyOutcome(result=result)
 
     if result.decision == Decision.ELIGIBLE:
@@ -2729,6 +2809,8 @@ def apply_decision(
         return ApplyOutcome(result=dataclasses.replace(result, applied_action="skipped (allow_triage=false)"))
 
     if result.decision == Decision.STALE:
+        is_vet_refresh = "waiting_for_vet" in result.reasons
+        desired_stale_labels = {"waiting-for-vet"} if is_vet_refresh else set()
         # Re-read PR invariants before issuing rebase (prevents rebasing a newly held/closed PR).
         default_branch = str(repo_cfg["default_branch"])
         fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
@@ -2748,6 +2830,20 @@ def apply_decision(
                 )
             )
         if fresh_holds:
+            if is_vet_refresh:
+                if (set(fresh_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+                    _sync_bot_labels(
+                        client, repo, pr_number, fresh_labels, desired_stale_labels, ensured_labels
+                    )
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        reasons=result.reasons + tuple(fresh_holds),
+                        existing_labels=fresh_labels,
+                        applied_action="aborted vet-refresh rebase (human hold added)",
+                    )
+                )
             held = dataclasses.replace(
                 result,
                 decision=Decision.REVIEW,
@@ -2757,6 +2853,35 @@ def apply_decision(
             return ApplyOutcome(
                 result=_post_alert(client, repo, pr_number, maintainer, app_bot_login, held, ensured_labels)
             )
+
+        if is_vet_refresh and result.verifier_workflow_id is not None and result.verifier_run_id is not None:
+            pre_runs = client.paginate_envelope(
+                f"repos/{repo}/actions/workflows/{result.verifier_workflow_id}/runs?event=pull_request&head_sha={result.head_sha}",
+                "workflow_runs",
+            )
+            pre_latest = _select_latest_verifier_run(
+                pre_runs,
+                repo,
+                result.head_ref or str((fresh_pr.get("head") or {}).get("ref", "")),
+                result.head_sha,
+                pr_number,
+            )
+            if (
+                pre_latest is None
+                or int(pre_latest["id"]) != result.verifier_run_id
+                or int(pre_latest.get("run_attempt", 1)) != result.verifier_run_attempt
+                or pre_latest.get("status") != "completed"
+                or pre_latest.get("conclusion") != "success"
+            ):
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        reasons=result.reasons + ("pre_rebase_verifier_run_changed",),
+                        existing_labels=fresh_labels,
+                        applied_action="aborted vet-refresh rebase (verifier rerun active)",
+                    )
+                )
 
         result = dataclasses.replace(result, existing_labels=fresh_labels)
         bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
@@ -2786,7 +2911,11 @@ def apply_decision(
         existing_for_head = [r for r in tracked_reqs if r["head"] == result.head_sha]
         if existing_for_head:
             req_time = _parse_iso_utc(existing_for_head[-1]["at"])
-            if req_time is not None and (now - req_time).total_seconds() / 3600.0 >= rebase_timeout_hours:
+            if (
+                not is_vet_refresh
+                and req_time is not None
+                and (now - req_time).total_seconds() / 3600.0 >= rebase_timeout_hours
+            ):
                 escalated = dataclasses.replace(
                     result,
                     decision=Decision.BLOCKED,
@@ -2797,13 +2926,35 @@ def apply_decision(
                         client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
                     )
                 )
-            if set(result.existing_labels) & MANAGED_BOT_LABELS:
-                _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+            if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+                _sync_bot_labels(
+                    client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
+                )
+            if is_vet_refresh:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        applied_action="rebase already requested for head",
+                    )
+                )
             return ApplyOutcome(
                 result=dataclasses.replace(result, applied_action="rebase already requested for head")
             )
 
         if total_rebases >= max_rebases:
+            if is_vet_refresh:
+                if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+                    _sync_bot_labels(
+                        client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
+                    )
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        applied_action="vet-refresh rebase budget reached (waiting silently)",
+                    )
+                )
             escalated = dataclasses.replace(
                 result,
                 decision=Decision.BLOCKED,
@@ -2815,8 +2966,10 @@ def apply_decision(
                 )
             )
 
-        if set(result.existing_labels) & MANAGED_BOT_LABELS:
-            _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+        if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+            _sync_bot_labels(
+                client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
+            )
 
         # Plain `@dependabot rebase` body first so Dependabot parses it reliably.
         client.request_json(
