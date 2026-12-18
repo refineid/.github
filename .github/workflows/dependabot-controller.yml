@@ -3,7 +3,7 @@
 name: Dependabot controller
 
 # Central reconciliation, alerting, and guarded auto-merge sweep across the
-# five RefineID repositories. Runs strictly on `main`:
+# six RefineID repositories. Runs strictly on `main`:
 #   1. `plan` runs without credentials/environments to verify unit tests and
 #      emit the validated target repository matrix.
 #   2. `reconcile` runs per repository inside the `main`-only `automerge`
@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_REPO" = "all" ]; then
-            repos='["core","unix","windows","android","apple"]'
+            repos='["core","unix","windows","android","apple","java"]'
           else
             case "$INPUT_REPO" in
               core|unix|windows|android|apple|java)
@@ -168,9 +168,12 @@ jobs:
       always() &&
       github.ref == 'refs/heads/main' &&
       (needs.plan.result == 'failure' || needs.reconcile.result == 'failure') &&
-      (github.event_name == 'schedule' || needs.plan.outputs.dry_run != 'true')
+      (github.event_name == 'schedule' || inputs.dry_run != true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: dependabot-controller-report
+      cancel-in-progress: false
     permissions:
       issues: write
     steps:

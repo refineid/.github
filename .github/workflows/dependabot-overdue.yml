@@ -26,6 +26,7 @@ env:
 jobs:
   overdue:
     name: Name the maintainer on overdue dependency updates
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
