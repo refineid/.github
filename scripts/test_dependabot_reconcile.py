@@ -1553,6 +1553,340 @@ jobs:
             dr._alert_key(dr.Decision.BLOCKED, ("merge_conflict",), dep_v1),
         )
 
+    def test_waiting_for_vet_and_not_started_defer_review_alerts_safely(self) -> None:
+        policy = _make_test_policy()
+        old_pr_ts = (NOW_UTC - dt.timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_pr_ts = (NOW_UTC - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        jobs_key = ("repos/refineid/core/actions/runs/9001/attempts/1/jobs", "jobs")
+        runs_key = (
+            f"repos/refineid/core/actions/workflows/101/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+
+        # 1. Unvetted PR with Cargo.lock version mismatch (e.g. Dependabot cooldown mismatch) stays silent WAITING even >72h.
+        c_mis, pr_mis = _make_cargo_eligible_client(
+            pr=_make_pr(
+                branch="dependabot/cargo/socket2-0.6.6",
+                base_sha=MAIN_SHA,
+                labels=["waiting-for-vet"],
+                updated_at=old_pr_ts,
+            )
+        )
+        c_mis.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(msg=_commit_msg("serde", "1.0.220", "version-update:semver-patch"))
+        ]
+        c_mis.tree_blobs[("refineid/core", HEAD_SHA, "Cargo.lock")] = (
+            "100644",
+            BLOB_NEW_SHA,
+            VALID_CARGO_LOCK_NEW.replace('version = "1.0.220"', 'version = "1.0.221"').replace(
+                '"serde 1.0.220"', '"serde 1.0.221"'
+            ),
+        )
+        c_mis.envelopes[jobs_key][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+        ]
+        r_mis = dr.evaluate_pr(
+            c_mis,
+            policy,
+            "refineid/core",
+            pr_mis,
+            OTHER_MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_mis.decision, dr.Decision.WAITING)
+        self.assertEqual(r_mis.next_action, "Wait silently for upstream cargo-vet audits")
+        self.assertIn("waiting_for_vet", r_mis.reasons)
+        self.assertIn(
+            "Cargo.lock:cargo_lock_version_mismatch:serde:declared=1.0.220:actual=1.0.221",
+            r_mis.reasons,
+        )
+        o_mis = dr.apply_decision(c_mis, policy, r_mis, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(c_mis.writes, [])
+        self.assertIsNone(o_mis.result.applied_action)
+
+        # Existing stale `dependency-review` label on an unvetted PR is silently cleared without commenting
+        # once head and verifier run are reconfirmed settled.
+        c_clear, _ = _make_cargo_eligible_client(
+            pr=_make_pr(
+                branch="dependabot/cargo/socket2-0.6.6",
+                base_sha=MAIN_SHA,
+                labels=["waiting-for-vet", "dependency-review"],
+                updated_at=old_pr_ts,
+            ),
+            write_handlers={
+                ("DELETE", "repos/refineid/core/issues/10/labels/dependency-review"): None,
+            },
+        )
+        o_clear = dr.apply_decision(
+            c_clear,
+            policy,
+            dataclasses.replace(r_mis, existing_labels=("waiting-for-vet", "dependency-review")),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o_clear.result.applied_action, "cleared stale bot labels")
+        self.assertEqual(
+            [(m, p) for m, p, _ in c_clear.writes],
+            [("DELETE", "repos/refineid/core/issues/10/labels/dependency-review")],
+        )
+
+        # Concurrent verifier rerun before apply_decision prevents label flapping on waiting_for_vet.
+        c_rerun, _ = _make_cargo_eligible_client(
+            pr=_make_pr(
+                branch="dependabot/cargo/socket2-0.6.6",
+                base_sha=MAIN_SHA,
+                labels=["waiting-for-vet", "dependency-review"],
+                updated_at=old_pr_ts,
+            ),
+        )
+        c_rerun.envelopes[runs_key][0].update({"run_attempt": 2, "status": "in_progress", "conclusion": None})
+        o_rerun = dr.apply_decision(
+            c_rerun,
+            policy,
+            dataclasses.replace(r_mis, existing_labels=("waiting-for-vet", "dependency-review")),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(c_rerun.writes, [])
+        self.assertIsNone(o_rerun.result.applied_action)
+
+        # 2. Full REVIEW -> WAITING -> REVIEW cycle on sensitive-package PR:
+        # stays quiet while waiting_for_vet, clears stale dependency-review, and PATCHes existing alert in place
+        # (zero new POST comments) once vetted (both key= marker across rebase and legacy :reasons= on same head).
+        c_sens, pr_sens = _make_cargo_eligible_client(
+            pr=_make_pr(labels=["waiting-for-vet", "dependency-review"], updated_at=old_pr_ts),
+            write_handlers={
+                ("DELETE", "repos/refineid/core/issues/10/labels/dependency-review"): None,
+            },
+        )
+        c_sens.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(msg=_commit_msg("getrandom", "0.4.4", "version-update:semver-patch"))
+        ]
+        c_sens.envelopes[jobs_key][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+        ]
+        r_sens_wait = dr.evaluate_pr(
+            c_sens,
+            policy,
+            "refineid/core",
+            pr_sens,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_sens_wait.decision, dr.Decision.WAITING)
+        self.assertIn("waiting_for_vet", r_sens_wait.reasons)
+        self.assertIn("sensitive_package:getrandom", r_sens_wait.reasons)
+        o_sens_wait = dr.apply_decision(c_sens, policy, r_sens_wait, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_sens_wait.result.applied_action, "cleared stale bot labels")
+        self.assertEqual(
+            [(m, p) for m, p, _ in c_sens.writes],
+            [("DELETE", "repos/refineid/core/issues/10/labels/dependency-review")],
+        )
+
+        # Now upstream vets getrandom -> verify-vet passes -> REVIEW PATCHes prior key= alert comment (even on new head!).
+        c_sens.envelopes[jobs_key][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "success"},
+        ]
+        pr_sens_vetted = _make_pr(labels=[], updated_at=old_pr_ts)
+        r_sens_vetted = dr.evaluate_pr(
+            c_sens,
+            policy,
+            "refineid/core",
+            pr_sens_vetted,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_sens_vetted.decision, dr.Decision.REVIEW)
+        self.assertNotIn("waiting_for_vet", r_sens_vetted.reasons)
+        self.assertIn("sensitive_package:getrandom", r_sens_vetted.reasons)
+
+        prior_key_marker = dr._status_marker(
+            HEAD_SHA_2, dr.Decision.REVIEW, r_sens_vetted.reasons + ("waiting_for_vet",), r_sens_vetted.deps
+        )
+        prior_review_body = (
+            f"@{policy['maintainer']} Dependabot PR #10 is **Review** at `{HEAD_SHA_2[:12]}` and will not auto-merge.\n\n\n"
+            f"Reasons:\n- `sensitive_package:getrandom`\n- `waiting_for_vet`\n\n{prior_key_marker}"
+        )
+        c_patch = FakeClient(
+            pages={
+                "repos/refineid/core/issues/10/comments": [
+                    {"id": 201, "user": {"login": policy["app_bot_login"]}, "body": prior_review_body}
+                ]
+            },
+            write_handlers={
+                ("PATCH", "repos/refineid/core/issues/comments/201"): {"id": 201},
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/10/labels"): [],
+            },
+        )
+        o_patch = dr.apply_decision(c_patch, policy, r_sens_vetted, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_patch.result.applied_action, "updated alert comment (no re-ping)")
+        self.assertFalse(any(m == "POST" and p.endswith("/comments") for m, p, _ in c_patch.writes))
+        self.assertIn(("PATCH", "repos/refineid/core/issues/comments/201"), [(m, p) for m, p, _ in c_patch.writes])
+
+        legacy_review_body = (
+            f"@{policy['maintainer']} Dependabot PR #10 is **Review** at `{HEAD_SHA[:12]}` and will not auto-merge.\n\n\n"
+            f"Reasons:\n- `sensitive_package:getrandom`\n- `waiting_for_vet`\n\n"
+            f"<!-- refineid-automerge-status:head={HEAD_SHA}:decision=Review:reasons=deadbeef0123 -->"
+        )
+        c_legacy = FakeClient(
+            pages={
+                "repos/refineid/core/issues/10/comments": [
+                    {"id": 202, "user": {"login": policy["app_bot_login"]}, "body": legacy_review_body}
+                ]
+            },
+            write_handlers={
+                ("PATCH", "repos/refineid/core/issues/comments/202"): {"id": 202},
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/10/labels"): [],
+            },
+        )
+        o_legacy = dr.apply_decision(c_legacy, policy, r_sens_vetted, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_legacy.result.applied_action, "updated alert comment (no re-ping)")
+        self.assertFalse(any(m == "POST" and p.endswith("/comments") for m, p, _ in c_legacy.writes))
+
+        # 3. Missing SHA verification step OR invalid non-merge commit parents in verify-cargo
+        # are NOT masked behind waiting_for_vet.
+        c_bad_build, pr_bad_build = _make_cargo_eligible_client()
+        c_bad_build.envelopes[jobs_key][0]["steps"] = [{"name": "Run tests", "conclusion": "success"}]
+        c_bad_build.envelopes[jobs_key][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+        ]
+        r_bad_build = dr.evaluate_pr(
+            c_bad_build,
+            policy,
+            "refineid/core",
+            pr_bad_build,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_bad_build.decision, dr.Decision.BLOCKED)
+        self.assertIn("ambiguous_or_missing_job_step_sha:verify-cargo", r_bad_build.reasons)
+
+        c_bad_parents, pr_bad_parents = _make_cargo_eligible_client()
+        c_bad_parents.envelopes[jobs_key][0]["steps"] = [
+            {"name": f"Verify Dependabot pull request on {HEAD_SHA}", "conclusion": "success"}
+        ]
+        c_bad_parents.envelopes[jobs_key][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {HEAD_SHA}", "conclusion": "skipped"},
+        ]
+        c_bad_parents.json_map[f"repos/refineid/core/git/commits/{HEAD_SHA}"] = {
+            "sha": HEAD_SHA,
+            "parents": [{"sha": MAIN_SHA}],
+        }
+        r_bad_parents = dr.evaluate_pr(
+            c_bad_parents,
+            policy,
+            "refineid/core",
+            pr_bad_parents,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_bad_parents.decision, dr.Decision.BLOCKED)
+        self.assertIn("checked_merge_parents_invalid", r_bad_parents.reasons)
+        self.assertNotIn("waiting_for_vet", r_bad_parents.reasons)
+
+        # 4. Merge conflict still outranks waiting_for_vet -> BLOCKED.
+        c_conf, pr_conf = _make_cargo_eligible_client(pr=_make_pr(mergeable=False))
+        c_conf.envelopes[jobs_key][1]["steps"] = [
+            {"name": "Run cargo-vet", "conclusion": "success"},
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+        ]
+        r_conf = dr.evaluate_pr(
+            c_conf,
+            policy,
+            "refineid/core",
+            pr_conf,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_conf.decision, dr.Decision.BLOCKED)
+        self.assertIn("merge_conflict", r_conf.reasons)
+        self.assertIn("waiting_for_vet", r_conf.reasons)
+
+        # 5. Fresh PR with verifier_run_not_started + review_reasons waits quietly without flapping labels,
+        # and escalates to BLOCKED based on head commit_date even if unrelated PR activity updates updated_at!
+        c_ns_fresh, pr_ns_fresh = _make_cargo_eligible_client(
+            pr=_make_pr(labels=["hold", "dependency-review"], updated_at=fresh_pr_ts)
+        )
+        c_ns_fresh.pages["repos/refineid/core/pulls/10/commits"] = [_make_commit(date=fresh_pr_ts)]
+        c_ns_fresh.envelopes[runs_key] = []
+        r_ns_fresh = dr.evaluate_pr(
+            c_ns_fresh,
+            policy,
+            "refineid/core",
+            pr_ns_fresh,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_ns_fresh.decision, dr.Decision.WAITING)
+        self.assertIn("verifier_run_not_started", r_ns_fresh.reasons)
+        self.assertIn("human_hold_label:hold", r_ns_fresh.reasons)
+        o_ns_fresh = dr.apply_decision(c_ns_fresh, policy, r_ns_fresh, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(c_ns_fresh.writes, [])
+        self.assertIsNone(o_ns_fresh.result.applied_action)
+
+        c_ns_stuck, pr_ns_stuck = _make_cargo_eligible_client(
+            pr=_make_pr(labels=["hold"], updated_at=fresh_pr_ts)
+        )
+        c_ns_stuck.pages["repos/refineid/core/pulls/10/commits"] = [_make_commit(date=old_pr_ts)]
+        c_ns_stuck.envelopes[runs_key] = []
+        r_ns_stuck = dr.evaluate_pr(
+            c_ns_stuck,
+            policy,
+            "refineid/core",
+            pr_ns_stuck,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_ns_stuck.decision, dr.Decision.BLOCKED)
+        self.assertIn("persistent_pending_state:72h", r_ns_stuck.reasons)
+        self.assertIn("verifier_run_not_started", r_ns_stuck.reasons)
+
+        # 6. A 72h-old PR whose verifier starts a new attempt during Step 6 freshness confirmation stays WAITING
+        # instead of immediately escalating to BLOCKED on head commit_date.
+        c_mid_rerun, pr_mid_rerun = _make_cargo_eligible_client(pr=_make_pr(updated_at=old_pr_ts))
+        c_mid_rerun.pages["repos/refineid/core/pulls/10/commits"] = [_make_commit(date=old_pr_ts)]
+        first_run = copy.deepcopy(c_mid_rerun.envelopes[runs_key][0])
+        second_run = copy.deepcopy(first_run)
+        second_run.update({"run_attempt": 2, "status": "in_progress", "conclusion": None})
+        c_mid_rerun.envelope_sequences[runs_key] = [[first_run], [second_run]]
+        r_mid_rerun = dr.evaluate_pr(
+            c_mid_rerun,
+            policy,
+            "refineid/core",
+            pr_mid_rerun,
+            MAIN_SHA,
+            {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_mid_rerun.decision, dr.Decision.WAITING)
+        self.assertEqual(r_mid_rerun.reasons, ("verifier_rerun_changed_during_evaluation",))
+
 
 if __name__ == "__main__":
     unittest.main()

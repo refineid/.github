@@ -2154,32 +2154,40 @@ def evaluate_pr(
                     blocked_reasons.append(f"duplicate_required_jobs:{','.join(dup_jobs)}")
                 elif missing_jobs:
                     blocked_reasons.append(f"missing_required_jobs:{','.join(missing_jobs)}")
-                elif vet_waiting:
-                    waiting_reasons.append("waiting_for_vet")
                 else:
-                    bad_step_jobs = [j for j in sorted(required_jobs) if len(job_shas[j]) != 1]
-                    all_job_shas = {next(iter(job_shas[j])) for j in required_jobs if len(job_shas[j]) == 1}
+                    checked_jobs = (
+                        sorted(j for j in required_jobs if j != "verify-vet")
+                        if vet_waiting
+                        else sorted(required_jobs)
+                    )
+                    bad_step_jobs = [j for j in checked_jobs if len(job_shas[j]) != 1]
+                    all_job_shas = {next(iter(job_shas[j])) for j in checked_jobs if len(job_shas[j]) == 1}
                     if bad_step_jobs:
                         blocked_reasons.append(f"ambiguous_or_missing_job_step_sha:{','.join(bad_step_jobs)}")
-                    elif len(all_job_shas) != 1:
+                    elif len(all_job_shas) != (1 if checked_jobs else 0):
                         blocked_reasons.append(f"divergent_checked_sha_across_jobs:{len(all_job_shas)}")
                     else:
-                        checked_merge_sha = next(iter(all_job_shas))
-                        pr_merge_commit_sha = pr.get("merge_commit_sha")
-                        if not pr_merge_commit_sha:
-                            unknown_reasons.append("pr_merge_commit_sha_missing")
-                        elif str(pr_merge_commit_sha) != checked_merge_sha:
-                            stale_reasons.append("checked_merge_sha_differs_from_pr_merge_commit")
-                        merge_commit = client.get_json(f"repos/{repo}/git/commits/{checked_merge_sha}")
-                        parents = [str(p.get("sha", "")) for p in merge_commit.get("parents") or []]
-                        if len(parents) != 2 or parents[1] != head_sha:
-                            blocked_reasons.append("checked_merge_parents_invalid")
-                        else:
-                            checked_base_sha = parents[0]
-                            if checked_base_sha != live_main_sha:
-                                stale_reasons.append(
-                                    f"stale_base:{checked_base_sha[:12]}!={live_main_sha[:12]}"
-                                )
+                        merge_parents_invalid = False
+                        if all_job_shas:
+                            checked_merge_sha = next(iter(all_job_shas))
+                            pr_merge_commit_sha = pr.get("merge_commit_sha")
+                            if not pr_merge_commit_sha:
+                                unknown_reasons.append("pr_merge_commit_sha_missing")
+                            elif str(pr_merge_commit_sha) != checked_merge_sha:
+                                stale_reasons.append("checked_merge_sha_differs_from_pr_merge_commit")
+                            merge_commit = client.get_json(f"repos/{repo}/git/commits/{checked_merge_sha}")
+                            parents = [str(p.get("sha", "")) for p in merge_commit.get("parents") or []]
+                            if len(parents) != 2 or parents[1] != head_sha:
+                                merge_parents_invalid = True
+                                blocked_reasons.append("checked_merge_parents_invalid")
+                            else:
+                                checked_base_sha = parents[0]
+                                if checked_base_sha != live_main_sha:
+                                    stale_reasons.append(
+                                        f"stale_base:{checked_base_sha[:12]}!={live_main_sha[:12]}"
+                                    )
+                        if vet_waiting and not merge_parents_invalid:
+                            waiting_reasons.append("waiting_for_vet")
 
     # 6. Pre-Eligible freshness confirmation: re-read default branch, full PR invariants, and runs.
     if not (blocked_reasons or unknown_reasons or review_reasons or waiting_reasons or stale_reasons):
@@ -2234,21 +2242,24 @@ def evaluate_pr(
             ):
                 waiting_reasons.append("verifier_rerun_changed_during_evaluation")
 
-    # 7. Persistent age escalation for stuck Unknown/Waiting PRs (including Unknown with review reasons).
-    # Unvetted PRs waiting for upstream cargo-vet audits are intentionally quiet until overdue.
+    # 7. Persistent age escalation for stuck Unknown/Waiting PRs (including Waiting with review reasons).
+    # Unvetted PRs waiting for upstream cargo-vet audits remain quiet until overdue, and a rerun
+    # newly detected during freshness confirmation waits for the next sweep to age from its run start.
     non_vet_waiting = [r for r in waiting_reasons if r != "waiting_for_vet"]
     active_ci_waiting = [r for r in non_vet_waiting if r.startswith("verifier_run_pending:")]
-    other_waiting = [r for r in non_vet_waiting if not r.startswith("verifier_run_pending:")]
-    if not blocked_reasons and (
-        unknown_reasons or active_ci_waiting or (other_waiting and not review_reasons)
-    ):
+    not_started_waiting = [r for r in non_vet_waiting if r == "verifier_run_not_started"]
+    if not blocked_reasons and (unknown_reasons or active_ci_waiting or not_started_waiting):
         persistent_hours = int(policy.get("persistent_unknown_hours", 24))
         now = now_utc or dt.datetime.now(dt.timezone.utc)
         candidate_ages: list[float] = []
-        if unknown_reasons or (other_waiting and not review_reasons):
+        if unknown_reasons:
             pr_ref_time = _parse_iso_utc(pr.get("updated_at")) or _parse_iso_utc(commit_date)
             if pr_ref_time is not None:
                 candidate_ages.append((now - pr_ref_time).total_seconds() / 3600.0)
+        if not_started_waiting:
+            head_ref_time = _parse_iso_utc(commit_date) or _parse_iso_utc(pr.get("updated_at"))
+            if head_ref_time is not None:
+                candidate_ages.append((now - head_ref_time).total_seconds() / 3600.0)
         if active_ci_waiting:
             ci_ref_time = (
                 _parse_iso_utc(latest_run_started_at)
@@ -2263,7 +2274,7 @@ def evaluate_pr(
                 blocked_reasons.append(f"persistent_pending_state:{int(max_age)}h")
 
     # 8. Combine ALL observations: definite Blocked outranks Unknown (`mergeable: null`),
-    # and an active verification run settles before sending a Review alert.
+    # and pending verification or upstream cargo-vet waits settle before sending a Review alert.
     all_reasons = tuple(blocked_reasons + unknown_reasons + review_reasons + waiting_reasons + stale_reasons)
     if blocked_reasons:
         decision = Decision.BLOCKED
@@ -2271,15 +2282,15 @@ def evaluate_pr(
     elif unknown_reasons:
         decision = Decision.UNKNOWN
         next_action = "Retry bounded snapshot read; alert if persistent"
-    elif active_ci_waiting:
+    elif waiting_reasons:
         decision = Decision.WAITING
-        next_action = "Wait for verification run to complete"
+        if waiting_reasons == ["waiting_for_vet"]:
+            next_action = "Wait silently for upstream cargo-vet audits"
+        else:
+            next_action = "Wait for verification run to complete"
     elif review_reasons:
         decision = Decision.REVIEW
         next_action = "Hold for maintainer review with reason list"
-    elif waiting_reasons:
-        decision = Decision.WAITING
-        next_action = "Wait for verification run to complete"
     elif stale_reasons:
         decision = Decision.STALE
         next_action = "Request Dependabot rebase onto current main"
@@ -2506,15 +2517,59 @@ def apply_decision(
     max_rebases = int(policy["max_rebases_per_pr"])
     rebase_timeout_hours = int(policy.get("rebase_timeout_hours", 12))
 
-    # Clear stale managed failure/review labels if PR transitioned to WAITING without an active CI run in progress.
+    # Clear stale managed failure/review labels once CI settles into a quiet wait (waiting_for_vet),
+    # reconfirming head and verifier run state to avoid flapping labels during concurrent reruns or rebases.
     if result.decision == Decision.WAITING:
+        ci_in_flight = any(
+            r.startswith("verifier_run_pending:")
+            or r
+            in (
+                "verifier_run_not_started",
+                "verifier_rerun_changed_during_evaluation",
+                "pre_merge_verifier_run_changed",
+            )
+            for r in result.reasons
+        )
         if (
             allow_triage
+            and "waiting_for_vet" in result.reasons
+            and not ci_in_flight
             and (set(result.existing_labels) & MANAGED_BOT_LABELS)
-            and not any(r.startswith("verifier_run_pending:") for r in result.reasons)
         ):
-            _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
-            return ApplyOutcome(result=dataclasses.replace(result, applied_action="cleared stale bot labels"))
+            still_settled = True
+            if result.verifier_workflow_id is not None and result.verifier_run_id is not None:
+                fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+                fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
+                fresh_labels = tuple(
+                    sorted(str(lbl.get("name", "")) for lbl in fresh_pr.get("labels") or [])
+                )
+                pre_runs = client.paginate_envelope(
+                    f"repos/{repo}/actions/workflows/{result.verifier_workflow_id}/runs?event=pull_request&head_sha={result.head_sha}",
+                    "workflow_runs",
+                )
+                pre_latest = _select_latest_verifier_run(
+                    pre_runs,
+                    repo,
+                    result.head_ref or str((fresh_pr.get("head") or {}).get("ref", "")),
+                    result.head_sha,
+                    pr_number,
+                )
+                if (
+                    fresh_pr.get("state") != "open"
+                    or fresh_pr.get("draft")
+                    or fresh_head_sha != result.head_sha
+                    or pre_latest is None
+                    or int(pre_latest["id"]) != result.verifier_run_id
+                    or int(pre_latest.get("run_attempt", 1)) != result.verifier_run_attempt
+                    or pre_latest.get("status") != "completed"
+                    or pre_latest.get("conclusion") != "success"
+                ):
+                    still_settled = False
+                else:
+                    result = dataclasses.replace(result, existing_labels=fresh_labels)
+            if still_settled and (set(result.existing_labels) & MANAGED_BOT_LABELS):
+                _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
+                return ApplyOutcome(result=dataclasses.replace(result, applied_action="cleared stale bot labels"))
         return ApplyOutcome(result=result)
 
     if result.decision == Decision.ELIGIBLE:
