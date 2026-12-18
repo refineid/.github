@@ -75,12 +75,25 @@ APPROVED_HOSTED_RUNNERS = frozenset({
 })
 SAFE_WORKFLOW_TRIGGERS = frozenset({"push", "pull_request", "workflow_dispatch", "schedule"})
 SAFE_PERMISSION_VALUES = frozenset({"read", "none"})
+ALLOWED_WORKFLOW_WRITE_PERMISSIONS = frozenset({"security-events"})
 HUMAN_HOLD_LABELS = frozenset({"do-not-merge", "hold", "manual-review"})
 DEPENDABOT_YAML_START_RE = re.compile(r"(?m)^---\s*\nupdated-dependencies:\s*\n")
 CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 VALID_ECOSYSTEMS = frozenset({"cargo", "gradle", "github_actions"})
 REBASE_STATE_PREFIX = "<!-- refineid-automerge-rebase-state:"
 REBASE_STATE_RE = re.compile(r"<!-- refineid-automerge-rebase-state:(\{.*?\}) -->", re.DOTALL)
+STATUS_MARKER_PREFIX = "<!-- refineid-automerge-status:"
+STATUS_MARKER_RE = re.compile(
+    r"<!-- refineid-automerge-status:head=(?P<head>[0-9a-f]{40,64}):decision=(?P<decision>[A-Za-z]+)"
+    r"(?::(?P<kind>key|reasons)=(?P<digest>[0-9a-f]{12}))? -->"
+)
+STALE_DIAGNOSTIC_PREFIXES = (
+    "pr_base_behind_main:",
+    "pr_commit_parent_behind_main:",
+    "stale_base:",
+)
+STALE_DIAGNOSTIC_EXACT = frozenset({"checked_merge_sha_differs_from_pr_merge_commit"})
+VOLATILE_ALERT_ONLY_EXACT = frozenset({"waiting_for_vet", "verifier_run_pending"})
 NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 LABEL_SPECS: dict[str, tuple[str, str]] = {
@@ -367,6 +380,39 @@ def validate_policy(policy: Any) -> None:
                     arr = eco_cfg.get(k)
                     if not isinstance(arr, list) or not all(isinstance(x, str) and x for x in arr):
                         raise PolicyValidationError(f"{ectx}.{k} must be a list of strings")
+                write_perms = eco_cfg.get("allowed_workflow_write_permissions")
+                if write_perms is not None:
+                    if not isinstance(write_perms, dict):
+                        raise PolicyValidationError(
+                            f"{ectx}.allowed_workflow_write_permissions must be an object"
+                        )
+                    allowed_set = set(eco_cfg["allowed_workflow_files"])
+                    excluded_set = set(eco_cfg["excluded_workflow_files"])
+                    for wf_path, perms in write_perms.items():
+                        if (
+                            not isinstance(wf_path, str)
+                            or wf_path not in allowed_set
+                            or wf_path in excluded_set
+                        ):
+                            raise PolicyValidationError(
+                                f"{ectx}.allowed_workflow_write_permissions[{wf_path!r}] "
+                                "must reference an allowed, non-excluded workflow"
+                            )
+                        if (
+                            not isinstance(perms, list)
+                            or not perms
+                            or not all(isinstance(p, str) and p for p in perms)
+                        ):
+                            raise PolicyValidationError(
+                                f"{ectx}.allowed_workflow_write_permissions[{wf_path!r}] "
+                                "must be a non-empty list of strings"
+                            )
+                        disallowed_perms = sorted(set(perms) - ALLOWED_WORKFLOW_WRITE_PERMISSIONS)
+                        if disallowed_perms:
+                            raise PolicyValidationError(
+                                f"{ectx}.allowed_workflow_write_permissions[{wf_path!r}] "
+                                f"contains disallowed write permissions: {disallowed_perms}"
+                            )
             else:
                 pats = eco_cfg.get("allowed_file_patterns")
                 if not isinstance(pats, list) or not all(isinstance(x, str) and x for x in pats):
@@ -926,10 +972,20 @@ def _extract_workflow_triggers(doc: dict[Any, Any]) -> tuple[set[str] | None, st
     return None, "workflow_invalid_triggers"
 
 
-def _is_safe_permissions_map(perms: Any) -> bool:
+def _is_safe_permissions_map(
+    perms: Any, allowed_write_keys: frozenset[str] = frozenset()
+) -> bool:
     if not isinstance(perms, dict):
         return False
-    return all(isinstance(k, str) and v in SAFE_PERMISSION_VALUES for k, v in perms.items())
+    for k, v in perms.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return False
+        if v in SAFE_PERMISSION_VALUES:
+            continue
+        if v == "write" and k in allowed_write_keys:
+            continue
+        return False
+    return True
 
 
 def _is_safe_runner(job: dict[Any, Any]) -> bool:
@@ -965,12 +1021,19 @@ def _yaml_contains_secret_expression(node: Any) -> bool:
 
 
 def verify_workflow_is_readonly_safe(
-    doc: dict[Any, Any], raw_text: str = "", only_jobs: set[str] | None = None
+    doc: dict[Any, Any],
+    raw_text: str = "",
+    only_jobs: set[str] | None = None,
+    allowed_job_write_permissions: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Enforce that an allowlisted workflow (or its changed jobs) is strictly read-only, secret-free, and GitHub-hosted."""
+    """Enforce that an allowlisted workflow (or its changed jobs) is secret-free, GitHub-hosted, and read-only (plus any policy-scoped job write keys)."""
     del raw_text  # Inspect decoded YAML AST, not raw text (catches YAML escape sequences & ignores comments).
     reasons: list[str] = []
-    if only_jobs is None and _yaml_contains_secret_expression(doc):
+    # Always reject secrets outside `jobs` (e.g. workflow-level `env:`), which every job inherits.
+    non_job_doc = {k: v for k, v in doc.items() if k != "jobs"}
+    if (only_jobs is None and _yaml_contains_secret_expression(doc)) or (
+        only_jobs is not None and _yaml_contains_secret_expression(non_job_doc)
+    ):
         reasons.append("workflow_references_secrets")
 
     triggers, trig_err = _extract_workflow_triggers(doc)
@@ -1001,7 +1064,9 @@ def verify_workflow_is_readonly_safe(
             reasons.append(f"workflow_reusable_job_disallowed:{job_id}")
         if "environment" in job:
             reasons.append(f"workflow_environment_disallowed:{job_id}")
-        if "permissions" in job and not _is_safe_permissions_map(job.get("permissions")):
+        if "permissions" in job and not _is_safe_permissions_map(
+            job.get("permissions"), allowed_write_keys=allowed_job_write_permissions
+        ):
             reasons.append(f"workflow_job_permissions_not_readonly:{job_id}")
         if not _is_safe_runner(job):
             reasons.append(f"workflow_unapproved_runner:{job_id}")
@@ -1050,9 +1115,12 @@ def _normalize_actions_workflow(
 
 
 def verify_workflow_uses_only_change(
-    old_text: str, new_text: str
+    old_text: str,
+    new_text: str,
+    *,
+    allowed_job_write_permissions: frozenset[str] = frozenset(),
 ) -> tuple[bool, str, list[WorkflowPinChange]]:
-    """Verify a workflow is read-only safe and ONLY updates SHA-pinned `uses:` on the same action repos."""
+    """Verify a workflow is safe and ONLY updates SHA-pinned `uses:` on the same action repos."""
     try:
         old_doc = strict_yaml_load(old_text)
         new_doc = strict_yaml_load(new_text)
@@ -1095,8 +1163,15 @@ def verify_workflow_uses_only_change(
         for loc, *_ in ast_changes
         if loc.startswith("jobs.") and len(loc.split(".")) >= 2
     }
+    # Workflows with policy-scoped job write permissions (e.g. codeql.yml) require whole-workflow validation.
+    scoped_jobs = None if allowed_job_write_permissions else (changed_jobs or None)
     for label, doc, txt in (("old", old_doc, old_text), ("new", new_doc, new_text)):
-        safety_errs = verify_workflow_is_readonly_safe(doc, txt, only_jobs=changed_jobs or None)
+        safety_errs = verify_workflow_is_readonly_safe(
+            doc,
+            txt,
+            only_jobs=scoped_jobs,
+            allowed_job_write_permissions=allowed_job_write_permissions,
+        )
         if safety_errs:
             return False, f"{label}_{safety_errs[0]}", []
 
@@ -1334,7 +1409,6 @@ class EvaluationResult:
     commit_date: str | None = None
     deps: tuple[DependencyChange, ...] = ()
     existing_labels: tuple[str, ...] = ()
-    existing_assignees: tuple[str, ...] = ()
     applied_action: str | None = None
 
 
@@ -1632,7 +1706,6 @@ def _check_pr_invariants(
     str | None,
     dict[str, Any] | None,
     tuple[str, ...],
-    tuple[str, ...],
 ]:
     """Check core PR identity, branch, repo, SHA format, and human hold invariants."""
     repo_cfg = policy["repositories"][repo]
@@ -1646,7 +1719,6 @@ def _check_pr_invariants(
     base_ref = str(base.get("ref", ""))
     user = pr.get("user") or {}
     raw_labels = tuple(sorted(str(lbl.get("name", "")) for lbl in pr.get("labels") or []))
-    raw_assignees = tuple(sorted(str(a.get("login", "")) for a in pr.get("assignees") or []))
 
     ineligible: list[str] = []
     if pr.get("state") != "open":
@@ -1674,7 +1746,7 @@ def _check_pr_invariants(
     if hold_labels:
         review_holds.append(f"human_hold_label:{','.join(hold_labels)}")
 
-    return ineligible, review_holds, eco_name, eco_cfg, raw_labels, raw_assignees
+    return ineligible, review_holds, eco_name, eco_cfg, raw_labels
 
 
 def _select_latest_verifier_run(
@@ -1733,7 +1805,6 @@ def evaluate_pr(
         eco_name,
         eco_cfg,
         raw_labels,
-        raw_assignees,
     ) = _check_pr_invariants(policy, repo, pr, live_main_sha)
 
     if ineligible_reasons:
@@ -1747,7 +1818,6 @@ def evaluate_pr(
             reasons=tuple(ineligible_reasons),
             next_action="No privileged PR mutation",
             existing_labels=raw_labels,
-            existing_assignees=raw_assignees,
         )
 
     assert eco_name is not None and eco_cfg is not None
@@ -1785,7 +1855,6 @@ def evaluate_pr(
                     ref_eco,
                     ref_eco_cfg,
                     raw_labels,
-                    raw_assignees,
                 ) = _check_pr_invariants(policy, repo, pr, live_main_sha)
                 head = pr.get("head") or {}
                 base = pr.get("base") or {}
@@ -1803,7 +1872,6 @@ def evaluate_pr(
                         reasons=tuple(ref_ineligible),
                         next_action="No privileged PR mutation",
                         existing_labels=raw_labels,
-                        existing_assignees=raw_assignees,
                     )
                 assert ref_eco is not None and ref_eco_cfg is not None
                 eco_name, eco_cfg = ref_eco, ref_eco_cfg
@@ -1928,7 +1996,11 @@ def evaluate_pr(
                         review_reasons.append(f"blob_sha_mismatch:{fname}")
                         continue
                     inspected_ecosystems_blob = True
-                    ok, wf_reason, pin_changes = verify_workflow_uses_only_change(old_blob, new_blob)
+                    extra_write_map = eco_cfg.get("allowed_workflow_write_permissions") or {}
+                    allowed_job_writes = frozenset(extra_write_map.get(fname) or ())
+                    ok, wf_reason, pin_changes = verify_workflow_uses_only_change(
+                        old_blob, new_blob, allowed_job_write_permissions=allowed_job_writes
+                    )
                     if not ok:
                         review_reasons.append(f"workflow_diff_rejected:{fname}:{wf_reason}")
                     else:
@@ -2014,6 +2086,7 @@ def evaluate_pr(
     checked_merge_sha: str | None = None
     latest_run_id: int | None = None
     latest_run_attempt: int | None = None
+    latest_run_started_at: str | None = None
     if wf_id is None:
         blocked_reasons.append(f"verifier_workflow_missing:{wf_path}")
     else:
@@ -2032,6 +2105,9 @@ def evaluate_pr(
             run_attempt = int(latest.get("run_attempt", 1))
             latest_run_id = run_id
             latest_run_attempt = run_attempt
+            raw_started = latest.get("run_started_at") or latest.get("created_at")
+            if isinstance(raw_started, str) and raw_started:
+                latest_run_started_at = raw_started
             run_url = str(latest.get("html_url", ""))
             if status != "completed":
                 waiting_reasons.append(f"verifier_run_pending:{status}")
@@ -2116,7 +2192,6 @@ def evaluate_pr(
             fresh_eco,
             _,
             raw_labels,
-            raw_assignees,
         ) = _check_pr_invariants(policy, repo, fresh_pr, fresh_main_sha)
         fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
         fresh_base_sha = str((fresh_pr.get("base") or {}).get("sha", ""))
@@ -2133,7 +2208,6 @@ def evaluate_pr(
                 reasons=tuple(fresh_ineligible),
                 next_action="No privileged PR mutation",
                 existing_labels=raw_labels,
-                existing_assignees=raw_assignees,
             )
         if fresh_holds:
             review_reasons.extend(fresh_holds)
@@ -2163,16 +2237,33 @@ def evaluate_pr(
     # 7. Persistent age escalation for stuck Unknown/Waiting PRs (including Unknown with review reasons).
     # Unvetted PRs waiting for upstream cargo-vet audits are intentionally quiet until overdue.
     non_vet_waiting = [r for r in waiting_reasons if r != "waiting_for_vet"]
-    if not blocked_reasons and (unknown_reasons or (non_vet_waiting and not review_reasons)):
+    active_ci_waiting = [r for r in non_vet_waiting if r.startswith("verifier_run_pending:")]
+    other_waiting = [r for r in non_vet_waiting if not r.startswith("verifier_run_pending:")]
+    if not blocked_reasons and (
+        unknown_reasons or active_ci_waiting or (other_waiting and not review_reasons)
+    ):
         persistent_hours = int(policy.get("persistent_unknown_hours", 24))
         now = now_utc or dt.datetime.now(dt.timezone.utc)
-        ref_time = _parse_iso_utc(pr.get("updated_at")) or _parse_iso_utc(commit_date)
-        if ref_time is not None:
-            age_hours = (now - ref_time).total_seconds() / 3600.0
-            if age_hours >= persistent_hours:
-                blocked_reasons.append(f"persistent_pending_state:{int(age_hours)}h")
+        candidate_ages: list[float] = []
+        if unknown_reasons or (other_waiting and not review_reasons):
+            pr_ref_time = _parse_iso_utc(pr.get("updated_at")) or _parse_iso_utc(commit_date)
+            if pr_ref_time is not None:
+                candidate_ages.append((now - pr_ref_time).total_seconds() / 3600.0)
+        if active_ci_waiting:
+            ci_ref_time = (
+                _parse_iso_utc(latest_run_started_at)
+                or _parse_iso_utc(pr.get("updated_at"))
+                or _parse_iso_utc(commit_date)
+            )
+            if ci_ref_time is not None:
+                candidate_ages.append((now - ci_ref_time).total_seconds() / 3600.0)
+        if candidate_ages:
+            max_age = max(candidate_ages)
+            if max_age >= persistent_hours:
+                blocked_reasons.append(f"persistent_pending_state:{int(max_age)}h")
 
-    # 8. Combine ALL observations: definite Blocked outranks Unknown (`mergeable: null`).
+    # 8. Combine ALL observations: definite Blocked outranks Unknown (`mergeable: null`),
+    # and an active verification run settles before sending a Review alert.
     all_reasons = tuple(blocked_reasons + unknown_reasons + review_reasons + waiting_reasons + stale_reasons)
     if blocked_reasons:
         decision = Decision.BLOCKED
@@ -2180,6 +2271,9 @@ def evaluate_pr(
     elif unknown_reasons:
         decision = Decision.UNKNOWN
         next_action = "Retry bounded snapshot read; alert if persistent"
+    elif active_ci_waiting:
+        decision = Decision.WAITING
+        next_action = "Wait for verification run to complete"
     elif review_reasons:
         decision = Decision.REVIEW
         next_action = "Hold for maintainer review with reason list"
@@ -2212,7 +2306,6 @@ def evaluate_pr(
         commit_date=commit_date,
         deps=tuple(parsed_deps),
         existing_labels=raw_labels,
-        existing_assignees=raw_assignees,
     )
 
 
@@ -2264,28 +2357,88 @@ def _app_comments(
     return [c for c in comments if (c.get("user") or {}).get("login") == app_bot_login]
 
 
+def _is_stale_diagnostic(reason: str) -> bool:
+    return reason in STALE_DIAGNOSTIC_EXACT or reason.startswith(STALE_DIAGNOSTIC_PREFIXES)
+
+
+def _alert_reasons(reasons: tuple[str, ...]) -> tuple[str, ...]:
+    """Strip volatile base-staleness diagnostics and stabilize elapsed-time/pending tokens for PR alert comments."""
+    rendered: list[str] = []
+    seen: set[str] = set()
+    for r in reasons:
+        if _is_stale_diagnostic(r):
+            continue
+        if r.startswith("persistent_pending_state:"):
+            item = "persistent_pending_state"
+        elif r.startswith("verifier_run_pending:"):
+            item = "verifier_run_pending"
+        else:
+            item = r
+        if item not in seen:
+            seen.add(item)
+            rendered.append(item)
+    return tuple(rendered) if rendered else reasons
+
+
 def _canonical_alert_reason(reason: str) -> str:
-    """Normalize volatile per-sweep diagnostics (like moving base SHAs) for alert deduplication."""
+    """Normalize volatile per-sweep diagnostics (like moving base SHAs or elapsed hours) for alert deduplication."""
     for prefix in (
         "pr_base_behind_main:",
         "pr_commit_parent_behind_main:",
         "stale_base:",
         "persistent_pending_state:",
+        "rebase_stalled:",
+        "verifier_run_pending:",
     ):
         if reason.startswith(prefix):
             return prefix[:-1]
     return reason
 
 
-def _status_marker(head_sha: str, decision: Decision, reasons: tuple[str, ...]) -> str:
-    canonical = sorted({_canonical_alert_reason(r) for r in reasons})
+def _alert_key(
+    decision: Decision,
+    reasons: tuple[str, ...],
+    deps: tuple[DependencyChange, ...] = (),
+) -> str:
+    alert_reasons = _alert_reasons(reasons)
+    canonical = sorted(
+        {
+            _canonical_alert_reason(r)
+            for r in alert_reasons
+            if r not in VOLATILE_ALERT_ONLY_EXACT and not r.startswith("verifier_run_pending:")
+        }
+    )
+    dep_key = sorted((d.name, d.version, d.update_type) for d in deps)
     payload = json.dumps(
-        {"decision": decision.value, "reasons": canonical},
+        {"decision": decision.value, "deps": dep_key, "reasons": canonical},
         separators=(",", ":"),
         sort_keys=True,
     )
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
-    return f"<!-- refineid-automerge-status:head={head_sha}:decision={decision.value}:reasons={digest} -->"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _status_marker(
+    head_sha: str,
+    decision: Decision,
+    reasons: tuple[str, ...],
+    deps: tuple[DependencyChange, ...] = (),
+) -> str:
+    digest = _alert_key(decision, reasons, deps)
+    return f"{STATUS_MARKER_PREFIX}head={head_sha}:decision={decision.value}:key={digest} -->"
+
+
+def _latest_status_comment(
+    bot_comments: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str, str, str | None] | None:
+    """Return `(comment, head_sha, decision, key_digest)` for the latest bot status comment."""
+    for c in reversed(bot_comments):
+        body = str(c.get("body", ""))
+        m = STATUS_MARKER_RE.search(body)
+        if not m:
+            continue
+        key_digest = m.group("digest") if m.group("kind") == "key" else None
+        return c, m.group("head"), m.group("decision"), key_digest
+    return None
 
 
 def _parse_rebase_tracking(
@@ -2353,9 +2506,13 @@ def apply_decision(
     max_rebases = int(policy["max_rebases_per_pr"])
     rebase_timeout_hours = int(policy.get("rebase_timeout_hours", 12))
 
-    # Clear stale managed failure/review labels if PR transitioned to WAITING.
+    # Clear stale managed failure/review labels if PR transitioned to WAITING without an active CI run in progress.
     if result.decision == Decision.WAITING:
-        if allow_triage and (set(result.existing_labels) & MANAGED_BOT_LABELS):
+        if (
+            allow_triage
+            and (set(result.existing_labels) & MANAGED_BOT_LABELS)
+            and not any(r.startswith("verifier_run_pending:") for r in result.reasons)
+        ):
             _sync_bot_labels(client, repo, pr_number, result.existing_labels, set(), ensured_labels)
             return ApplyOutcome(result=dataclasses.replace(result, applied_action="cleared stale bot labels"))
         return ApplyOutcome(result=result)
@@ -2375,7 +2532,7 @@ def apply_decision(
         fresh_ref = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
         fresh_main_sha = str((fresh_ref.get("object") or {}).get("sha", ""))
         fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
-        fresh_ineligible, fresh_holds, _, _, fresh_labels, _ = _check_pr_invariants(
+        fresh_ineligible, fresh_holds, _, _, fresh_labels = _check_pr_invariants(
             policy, repo, fresh_pr, fresh_main_sha
         )
         fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
@@ -2522,7 +2679,7 @@ def apply_decision(
         fresh_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
         fresh_ref = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
         fresh_main_sha = str((fresh_ref.get("object") or {}).get("sha", ""))
-        fresh_ineligible, fresh_holds, _, _, fresh_labels, fresh_assignees = _check_pr_invariants(
+        fresh_ineligible, fresh_holds, _, _, fresh_labels = _check_pr_invariants(
             policy, repo, fresh_pr, fresh_main_sha
         )
         fresh_head_sha = str((fresh_pr.get("head") or {}).get("sha", ""))
@@ -2541,15 +2698,12 @@ def apply_decision(
                 decision=Decision.REVIEW,
                 reasons=result.reasons + tuple(fresh_holds),
                 existing_labels=fresh_labels,
-                existing_assignees=fresh_assignees,
             )
             return ApplyOutcome(
                 result=_post_alert(client, repo, pr_number, maintainer, app_bot_login, held, ensured_labels)
             )
 
-        result = dataclasses.replace(
-            result, existing_labels=fresh_labels, existing_assignees=fresh_assignees
-        )
+        result = dataclasses.replace(result, existing_labels=fresh_labels)
         bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
         plain_rebases = [
             c for c in bot_comments if str(c.get("body", "")).strip() == "@dependabot rebase"
@@ -2645,42 +2799,46 @@ def _post_alert(
     else:
         desired_labels = {"dependency-review"}
 
-    marker = _status_marker(result.head_sha, result.decision, result.reasons)
-    bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
-    already_notified = any(marker in str(c.get("body", "")) for c in bot_comments)
+    alert_reasons = _alert_reasons(result.reasons)
+    alert_key = _alert_key(result.decision, result.reasons, result.deps)
+    marker = _status_marker(result.head_sha, result.decision, result.reasons, result.deps)
+    reason_lines = "\n".join(f"- `{r}`" for r in alert_reasons)
+    run_line = f"\nFailed verification run: {result.failed_run_url}\n" if result.failed_run_url else "\n"
+    comment_body = (
+        f"@{maintainer} Dependabot PR #{pr_number} is **{result.decision.value}** "
+        f"at `{result.head_sha[:12]}` and will not auto-merge.\n"
+        f"{run_line}\nReasons:\n{reason_lines}\n\n{marker}"
+    )
 
-    # Idempotent assignment with response verification.
-    if maintainer not in result.existing_assignees:
-        assign_resp = client.request_json(
-            "POST",
-            f"repos/{repo}/issues/{pr_number}/assignees",
-            {"assignees": [maintainer]},
+    bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
+    latest = _latest_status_comment(bot_comments)
+    already_notified = (
+        latest is not None
+        and latest[2] == result.decision.value
+        and (
+            latest[1] == result.head_sha
+            or (latest[3] is not None and latest[3] == alert_key)
         )
-        returned_assignees = {
-            str(a.get("login", ""))
-            for a in (assign_resp.get("assignees") or [])
-            if isinstance(a, dict)
-        } if isinstance(assign_resp, dict) else set()
-        if maintainer not in returned_assignees:
-            raise RuntimeError(
-                f"GitHub did not apply assignee {maintainer!r} on {repo}#{pr_number}"
-            )
+    )
 
     if not already_notified:
-        reason_lines = "\n".join(f"- `{r}`" for r in result.reasons)
-        run_line = f"\nFailed verification run: {result.failed_run_url}\n" if result.failed_run_url else "\n"
-        comment_body = (
-            f"@{maintainer} Dependabot PR #{pr_number} is **{result.decision.value}** "
-            f"at `{result.head_sha[:12]}` and will not auto-merge.\n"
-            f"{run_line}\nReasons:\n{reason_lines}\n\n{marker}"
-        )
         client.request_json(
             "POST",
             f"repos/{repo}/issues/{pr_number}/comments",
             {"body": comment_body},
         )
+        action = "alerted maintainer"
+    elif str(latest[0].get("body", "")) != comment_body and latest[0].get("id") is not None:
+        client.request_json(
+            "PATCH",
+            f"repos/{repo}/issues/comments/{int(latest[0]['id'])}",
+            {"body": comment_body},
+        )
+        action = "updated alert comment (no re-ping)"
+    else:
+        action = "labels synced (already alerted)"
+
     _sync_bot_labels(client, repo, pr_number, result.existing_labels, desired_labels, ensured_labels)
-    action = "alerted maintainer" if not already_notified else "labels synced (already alerted)"
     return dataclasses.replace(result, applied_action=action)
 
 

@@ -92,13 +92,16 @@
           "required_jobs": ["verify-actions"],
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [
+            ".github/workflows/codeql.yml",
             ".github/workflows/core-quality.yml",
             ".github/workflows/dependabot-verify.yml",
             ".github/workflows/dependency-audit.yml",
             ".github/workflows/refresh-vet-imports.yml"
           ],
+          "allowed_workflow_write_permissions": {
+            ".github/workflows/codeql.yml": ["security-events"]
+          },
           "excluded_workflow_files": [
-            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml"
           ]
         }
@@ -124,12 +127,15 @@
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [
             ".github/workflows/ci.yml",
+            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-verify.yml",
             ".github/workflows/dependency-audit.yml",
             ".github/workflows/refresh-vet-imports.yml"
           ],
+          "allowed_workflow_write_permissions": {
+            ".github/workflows/codeql.yml": ["security-events"]
+          },
           "excluded_workflow_files": [
-            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml",
             ".github/workflows/flake-update.yml",
             ".github/workflows/packages.yml",
@@ -158,12 +164,15 @@
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [
             ".github/workflows/ci.yml",
+            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-verify.yml",
             ".github/workflows/dependency-audit.yml",
             ".github/workflows/refresh-vet-imports.yml"
           ],
+          "allowed_workflow_write_permissions": {
+            ".github/workflows/codeql.yml": ["security-events"]
+          },
           "excluded_workflow_files": [
-            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml",
             ".github/workflows/track-core-main.yml"
           ]
@@ -199,11 +208,14 @@
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [
             ".github/workflows/check.yml",
+            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-verify-actions.yml",
             ".github/workflows/dependency-audit.yml"
           ],
+          "allowed_workflow_write_permissions": {
+            ".github/workflows/codeql.yml": ["security-events"]
+          },
           "excluded_workflow_files": [
-            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml",
             ".github/workflows/track-core-main.yml"
           ]
@@ -222,11 +234,14 @@
           "required_jobs": ["verify-actions"],
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [
+            ".github/workflows/codeql.yml",
             ".github/workflows/swift.yml",
             ".github/workflows/dependabot-verify.yml"
           ],
+          "allowed_workflow_write_permissions": {
+            ".github/workflows/codeql.yml": ["security-events"]
+          },
           "excluded_workflow_files": [
-            ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-overdue.yml"
           ]
         }
