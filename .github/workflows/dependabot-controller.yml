@@ -190,10 +190,10 @@ jobs:
           set -euo pipefail
           body="The central Dependabot controller failed on \`main\` (\`plan=${PLAN_RESULT}\`, \`reconcile=${RECONCILE_RESULT}\`). See the latest run: ${RUN_URL}"
           gh label create dependabot-controller --description 'The central Dependabot controller workflow failed' --color B60205 --force
-          number="$(gh issue list --label dependabot-controller --state open --json number --jq '.[0].number // empty')"
+          number="$(gh issue list --label dependabot-controller --author 'app/github-actions' --state open --json number --jq '.[0].number // empty')"
           if [ -z "$number" ]; then
-            gh issue create --title 'Dependabot controller failed' --label dependabot-controller --assignee "$MAINTAINER" \
-              --body "$body"
+            gh issue create --title 'Dependabot controller failed' --label dependabot-controller \
+              --body "@${MAINTAINER} ${body}"
           else
             gh issue edit "$number" --body "$body"
           fi
