@@ -920,7 +920,18 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
                         "pull_requests": [{"number": 6}],
                         "html_url": "https://github.com/refineid/android/actions/runs/49031908472",
                     }
-                ]
+                ],
+                ("repos/refineid/android/actions/runs/49031908472/attempts/1/jobs", "jobs"): [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "success"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "failure"},
+                        ],
+                    }
+                ],
             },
         )
         r6 = dr.evaluate_pr(
@@ -2647,6 +2658,585 @@ checksum = "{CKSUM_SERDE_OLD}"
             mergeable_retry_delay_s=0.0,
         )
         self.assertEqual(r_java.decision, dr.Decision.ELIGIBLE, r_java.reasons)
+
+    def test_pre_verification_setup_failure_waits_rebases_and_escalates_fail_closed(self) -> None:
+        policy = _make_test_policy()
+        runs_key = (
+            f"repos/refineid/android/actions/workflows/202/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+        jobs_key = ("repos/refineid/android/actions/runs/5501/attempts/1/jobs", "jobs")
+        fresh_run_ts = (NOW_UTC - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_run_ts = (NOW_UTC - dt.timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _make_android_failed_client(
+            *,
+            base_sha: str = MAIN_SHA,
+            commit_parent: str = MAIN_SHA,
+            run_started_at: str = fresh_run_ts,
+            steps: list[dict[str, Any]] | None = None,
+            labels: list[str] | None = None,
+            jobs_error: Exception | None = None,
+        ) -> tuple[FakeClient, dict[str, Any]]:
+            pr = _make_pr(
+                repo="refineid/android",
+                number=55,
+                branch="dependabot/cargo/native/refineid-android-core/jni-0.22.5",
+                base_sha=base_sha,
+                labels=labels,
+                updated_at=run_started_at,
+            )
+            envelopes: dict[tuple[str, str], Any] = {
+                runs_key: [
+                    {
+                        "id": 5501,
+                        "run_number": 1,
+                        "run_attempt": 1,
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "event": "pull_request",
+                        "head_branch": pr["head"]["ref"],
+                        "head_sha": HEAD_SHA,
+                        "head_repository": {"full_name": "refineid/android"},
+                        "pull_requests": [{"number": 55}],
+                        "run_started_at": run_started_at,
+                        "created_at": run_started_at,
+                        "html_url": "https://github.com/refineid/android/actions/runs/5501",
+                    }
+                ],
+            }
+            if jobs_error is not None:
+                envelopes[jobs_key] = jobs_error
+            else:
+                envelopes[jobs_key] = [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": steps
+                        if steps is not None
+                        else [
+                            {"number": 2, "name": "Check out refineid-android", "conclusion": "success"},
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                            {
+                                "number": 12,
+                                "name": f"Run the full quality floor on {MERGE_SHA}",
+                                "conclusion": "skipped",
+                            },
+                        ],
+                    }
+                ]
+            c = FakeClient(
+                json_map={
+                    "repos/refineid/android/pulls/55": pr,
+                    "repos/refineid/android/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+                },
+                pages={
+                    "repos/refineid/android/pulls/55/commits": [
+                        _make_commit(
+                            parent_sha=commit_parent,
+                            msg=_commit_msg("jni", "0.22.5", "version-update:semver-patch"),
+                            date=run_started_at,
+                        )
+                    ],
+                    "repos/refineid/android/pulls/55/files": [
+                        {"filename": "native/refineid-android-core/Cargo.toml", "status": "modified", "changes": 2}
+                    ],
+                    "repos/refineid/android/issues/55/comments": [],
+                },
+                envelopes=envelopes,
+            )
+            return c, pr
+
+        # 1. Pure pre-verification setup outage (Set up JDK) -> WAITING (0 emails), NOT immediate BLOCKED!
+        c_wait, pr_wait = _make_android_failed_client()
+        r_wait = dr.evaluate_pr(
+            c_wait, policy, "refineid/android", pr_wait, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_wait.decision, dr.Decision.WAITING)
+        self.assertIn("verifier_setup_failure:Set up JDK", r_wait.reasons)
+        self.assertEqual(r_wait.failed_run_url, "https://github.com/refineid/android/actions/runs/5501")
+        o_wait = dr.apply_decision(c_wait, policy, r_wait, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(c_wait.writes, [])
+        self.assertIsNone(o_wait.result.applied_action)
+
+        # 2. Same setup outage when main has moved -> STALE -> bounded @dependabot rebase triggers fresh CI!
+        c_stale, pr_stale = _make_android_failed_client(base_sha=OTHER_MAIN_SHA, commit_parent=OTHER_MAIN_SHA)
+        c_stale.write_handlers = {
+            ("POST", "repos/refineid/android/issues/55/comments"): {"id": 500},
+        }
+        r_stale = dr.evaluate_pr(
+            c_stale, policy, "refineid/android", pr_stale, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_stale.decision, dr.Decision.STALE)
+        o_stale = dr.apply_decision(c_stale, policy, r_stale, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_stale.result.applied_action, "posted @dependabot rebase")
+        self.assertIn(("POST", "repos/refineid/android/issues/55/comments", {"body": "@dependabot rebase"}), c_stale.writes)
+
+        # 2b. Human hold prevents setup-recovery rebase and stays WAITING quietly.
+        c_hold, pr_hold = _make_android_failed_client(
+            base_sha=OTHER_MAIN_SHA, commit_parent=OTHER_MAIN_SHA, labels=["hold"]
+        )
+        r_hold = dr.evaluate_pr(
+            c_hold, policy, "refineid/android", pr_hold, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_hold.decision, dr.Decision.WAITING)
+
+        # 3. Setup outage persisting >= 24h escalates to BLOCKED with clickable failed_run_url.
+        c_old, pr_old = _make_android_failed_client(run_started_at=old_run_ts)
+        r_old = dr.evaluate_pr(
+            c_old, policy, "refineid/android", pr_old, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_old.decision, dr.Decision.BLOCKED)
+        self.assertIn("persistent_pending_state:25h", r_old.reasons)
+        self.assertIn("verifier_setup_failure:Set up JDK", r_old.reasons)
+        self.assertEqual(r_old.failed_run_url, "https://github.com/refineid/android/actions/runs/5501")
+
+        # 3b. Multi-attempt setup failure (created 25h ago, attempt 2 restarted 2h ago) MUST NOT reset the 24h clock!
+        c_rerun_clock, pr_rerun_clock = _make_android_failed_client(run_started_at=fresh_run_ts)
+        c_rerun_clock.envelopes[runs_key][0].update(
+            {"run_attempt": 2, "created_at": old_run_ts, "run_started_at": fresh_run_ts}
+        )
+        c_rerun_clock.envelopes[("repos/refineid/android/actions/runs/5501/attempts/2/jobs", "jobs")] = (
+            c_rerun_clock.envelopes[jobs_key]
+        )
+        r_rerun_clock = dr.evaluate_pr(
+            c_rerun_clock, policy, "refineid/android", pr_rerun_clock, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_rerun_clock.decision, dr.Decision.BLOCKED)
+        self.assertIn("persistent_pending_state:25h", r_rerun_clock.reasons)
+
+        # 4. Fail-closed checks: verification failure, post-verification EU DSS failure, broad/non-allowlisted step,
+        # missing/unnumbered/non-skipped SHA marker, unknown conclusions, non-required job failure, empty steps,
+        # and jobs API errors MUST all remain immediate BLOCKED.
+        for label, custom_jobs, err in [
+            (
+                "verification step failed",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "success"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "failure"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "post-verification step failed",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"},
+                            {"number": 13, "name": "Run independent EU DSS 6.5.1 validation gate", "conclusion": "failure"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "confirm checkout SHA failed",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 3, "name": "Confirm checked-out revision matches event SHA", "conclusion": "failure"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "trailing-whitespace setup step name",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK ", "conclusion": "failure"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "broad non-allowlisted Install step",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Install dependencies and run security audit", "conclusion": "failure"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "missing SHA verification marker",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "unnumbered SHA verification marker",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                            {"name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "empty SHA verification marker conclusion",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": ""},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "unknown step conclusion",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                            {"number": 5, "name": "Set up Gradle", "conclusion": "action_required"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "unknown job conclusion",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "stale",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    }
+                ],
+                None,
+            ),
+            (
+                "non-required downstream job failed",
+                [
+                    {
+                        "name": "check",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "steps": [
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"},
+                        ],
+                    },
+                    {
+                        "name": "downstream-audit",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"number": 4, "name": "Set up JDK", "conclusion": "failure"},
+                            {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "skipped"},
+                        ],
+                    },
+                ],
+                None,
+            ),
+            (
+                "empty steps",
+                [{"name": "check", "status": "completed", "conclusion": "failure", "steps": []}],
+                None,
+            ),
+            ("jobs API error", None, dr.GitHubApiError("GET", "jobs", 500, "Internal Server Error")),
+        ]:
+            with self.subTest(case=label):
+                c_bad, pr_bad = _make_android_failed_client(jobs_error=err)
+                if custom_jobs is not None:
+                    c_bad.envelopes[jobs_key] = custom_jobs
+                r_bad = dr.evaluate_pr(
+                    c_bad, policy, "refineid/android", pr_bad, MAIN_SHA, {".github/workflows/check.yml": 202},
+                    now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+                )
+                self.assertEqual(r_bad.decision, dr.Decision.BLOCKED)
+                self.assertIn("verifier_run_failure", r_bad.reasons)
+
+        # 4b. Pre-POST TOCTOU guard: hold or newly started verifier run appearing right before recovery rebase POST aborts!
+        for race_label, add_hold, start_new_run in [
+            ("hold added before recovery rebase POST", True, False),
+            ("verifier rerun started before recovery rebase POST", False, True),
+        ]:
+            with self.subTest(case=race_label):
+                c_race, pr_race = _make_android_failed_client(
+                    base_sha=OTHER_MAIN_SHA, commit_parent=OTHER_MAIN_SHA
+                )
+                r_race = dr.evaluate_pr(
+                    c_race, policy, "refineid/android", pr_race, MAIN_SHA, {".github/workflows/check.yml": 202},
+                    now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+                )
+                self.assertEqual(r_race.decision, dr.Decision.STALE)
+                pr_with_hold = copy.deepcopy(pr_race)
+                pr_with_hold["labels"] = [{"name": "hold"}]
+                if add_hold:
+                    c_race.json_sequences["repos/refineid/android/pulls/55"] = [pr_race, pr_with_hold]
+                if start_new_run:
+                    new_run = copy.deepcopy(c_race.envelopes[runs_key][0])
+                    new_run.update({"run_attempt": 2, "status": "in_progress", "conclusion": None})
+                    c_race.envelope_sequences[runs_key] = [c_race.envelopes[runs_key], [new_run]]
+                o_race = dr.apply_decision(c_race, policy, r_race, 0, set(), now_utc=NOW_UTC)
+                self.assertEqual(o_race.result.decision, dr.Decision.WAITING)
+                self.assertEqual(c_race.writes, [])
+
+        # 5. Older stale verifier_run_not_started (>= 15 min for both commit_date and updated_at) -> STALE (rebase),
+        # while freshly pushed commits (even with an old commit_date!) stay WAITING to avoid racing webhook dispatch.
+        runs_java_key = (
+            f"repos/refineid/java/actions/workflows/301/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+        for label, commit_mins_ago, updated_mins_ago, expected_decision in [
+            ("fresh 5m stale unstarted waits", 5, 5, dr.Decision.WAITING),
+            ("fresh push of old commit waits", 120, 3, dr.Decision.WAITING),
+            ("missing updated_at waits fail-closed", 120, None, dr.Decision.WAITING),
+            ("older 30m stale unstarted rebases", 30, 30, dr.Decision.STALE),
+        ]:
+            with self.subTest(case=label):
+                c_ts = (NOW_UTC - dt.timedelta(minutes=commit_mins_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                u_ts = (
+                    (NOW_UTC - dt.timedelta(minutes=updated_mins_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if updated_mins_ago is not None
+                    else ""
+                )
+                pr_j = _make_pr(
+                    repo="refineid/java",
+                    number=6,
+                    branch="dependabot/maven/httpcore5.version-5.5.1",
+                    base_sha=OTHER_MAIN_SHA,
+                    updated_at=u_ts,
+                )
+                c_j = FakeClient(
+                    json_map={"repos/refineid/java/pulls/6": pr_j},
+                    pages={
+                        "repos/refineid/java/pulls/6/commits": [
+                            _make_commit(
+                                parent_sha=OTHER_MAIN_SHA,
+                                msg=_commit_msg("org.apache.httpcomponents.core5:httpcore5", "5.5.1", "version-update:semver-minor"),
+                                date=c_ts,
+                            )
+                        ],
+                        "repos/refineid/java/pulls/6/files": [
+                            {"filename": "pom.xml", "status": "modified", "changes": 2}
+                        ],
+                    },
+                    envelopes={runs_java_key: []},
+                    tree_blobs={
+                        ("refineid/java", OTHER_MAIN_SHA, "pom.xml"): ("100644", BLOB_OLD_SHA, "<project/>"),
+                        ("refineid/java", HEAD_SHA, "pom.xml"): ("100644", BLOB_NEW_SHA, "<project/>"),
+                    },
+                )
+                r_j = dr.evaluate_pr(
+                    c_j, policy, "refineid/java", pr_j, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 301},
+                    now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+                )
+                self.assertEqual(r_j.decision, expected_decision)
+
+    def test_blocked_to_review_recovery_patches_in_place_without_second_ping(self) -> None:
+        policy = _make_test_policy()
+        dep_jni = (dr.DependencyChange("jni", "0.22.5", "version-update:semver-patch"),)
+        dep_jni_next = (dr.DependencyChange("jni", "0.22.6", "version-update:semver-patch"),)
+        review_reasons = (
+            "native/refineid-android-core/Cargo.lock:cargo_lock_packages_added:android_system_properties",
+            "file_outside_allowlist:native/refineid-android-core/Cargo.toml",
+        )
+        blocked_reasons = ("verifier_run_failure",) + review_reasons
+
+        # 1. Blocked comment already listed all review reasons -> clearing failure to Review PATCHes in place (0 new emails)!
+        blocked_marker = dr._status_marker(HEAD_SHA, dr.Decision.BLOCKED, blocked_reasons, dep_jni)
+        blocked_body = (
+            f"@{policy['maintainer']} Dependabot PR #55 is **Blocked** at `{HEAD_SHA[:12]}` and will not auto-merge.\n\n"
+            f"Failed verification run: https://github.com/refineid/android/actions/runs/5501\n\n"
+            "Reasons:\n"
+            + "\n".join(f"- `{r}`" for r in blocked_reasons)
+            + f"\n\n{blocked_marker}"
+        )
+        res_review = dr.EvaluationResult(
+            repo="refineid/android",
+            pr_number=55,
+            pr_url="https://github.com/refineid/android/pull/55",
+            ecosystem="cargo",
+            head_sha=HEAD_SHA_2,
+            decision=dr.Decision.REVIEW,
+            reasons=review_reasons,
+            next_action="Hold for maintainer review",
+            deps=dep_jni,
+            existing_labels=("dependency-failed",),
+        )
+        c_patch = FakeClient(
+            pages={
+                "repos/refineid/android/issues/55/comments": [
+                    {"id": 701, "user": {"login": policy["app_bot_login"]}, "body": blocked_body}
+                ]
+            },
+            write_handlers={
+                ("PATCH", "repos/refineid/android/issues/comments/701"): {"id": 701},
+                ("POST", "repos/refineid/android/labels"): {},
+                ("POST", "repos/refineid/android/issues/55/labels"): [],
+                ("DELETE", "repos/refineid/android/issues/55/labels/dependency-failed"): None,
+            },
+        )
+        o_patch = dr.apply_decision(c_patch, policy, res_review, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_patch.result.applied_action, "updated alert comment (no re-ping)")
+        self.assertIn(("PATCH", "repos/refineid/android/issues/comments/701"), [(m, p) for m, p, _ in c_patch.writes])
+        self.assertFalse(any(m == "POST" and p.endswith("/comments") for m, p, _ in c_patch.writes))
+        patched_body = next(payload["body"] for m, p, payload in c_patch.writes if m == "PATCH")
+        self.assertNotIn("\n\n\n", patched_body)
+        self.assertIn("Review and merge, or close.", patched_body)
+
+        # 2. If a newer dependency version arrives on Blocked -> Review, DO POST a fresh alert!
+        c_new_dep = FakeClient(
+            pages={
+                "repos/refineid/android/issues/55/comments": [
+                    {"id": 701, "user": {"login": policy["app_bot_login"]}, "body": blocked_body}
+                ]
+            },
+            write_handlers={
+                ("POST", "repos/refineid/android/issues/55/comments"): {"id": 702},
+                ("POST", "repos/refineid/android/labels"): {},
+                ("POST", "repos/refineid/android/issues/55/labels"): [],
+                ("DELETE", "repos/refineid/android/issues/55/labels/dependency-failed"): None,
+            },
+        )
+        o_new_dep = dr.apply_decision(
+            c_new_dep,
+            policy,
+            dataclasses.replace(res_review, deps=dep_jni_next),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o_new_dep.result.applied_action, "alerted maintainer")
+        self.assertIn(("POST", "repos/refineid/android/issues/55/comments"), [(m, p) for m, p, _ in c_new_dep.writes])
+
+        # 2b. If a brand-new review reason appears with unchanged deps on Blocked -> Review, DO POST a fresh alert!
+        c_new_reason = FakeClient(
+            pages={
+                "repos/refineid/android/issues/55/comments": [
+                    {"id": 701, "user": {"login": policy["app_bot_login"]}, "body": blocked_body}
+                ]
+            },
+            write_handlers={
+                ("POST", "repos/refineid/android/issues/55/comments"): {"id": 702},
+                ("POST", "repos/refineid/android/labels"): {},
+                ("POST", "repos/refineid/android/issues/55/labels"): [],
+                ("DELETE", "repos/refineid/android/issues/55/labels/dependency-failed"): None,
+            },
+        )
+        o_new_reason = dr.apply_decision(
+            c_new_reason,
+            policy,
+            dataclasses.replace(res_review, reasons=review_reasons + ("sensitive_package:jni",)),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o_new_reason.result.applied_action, "alerted maintainer")
+        self.assertIn(("POST", "repos/refineid/android/issues/55/comments"), [(m, p) for m, p, _ in c_new_reason.writes])
+
+        # 3. Legacy Blocked marker (without :deps=) verifies deps via reconstructed :key= digest:
+        # matching deps PATCHes cleanly, while a changed dependency version POSTs a fresh alert!
+        legacy_key = dr._alert_key(dr.Decision.BLOCKED, blocked_reasons, dep_jni)
+        legacy_blocked_body = (
+            f"@{policy['maintainer']} Dependabot PR #55 is **Blocked** at `{HEAD_SHA[:12]}` and will not auto-merge.\n\n"
+            "Reasons:\n"
+            + "\n".join(f"- `{r}`" for r in blocked_reasons)
+            + f"\n\n<!-- refineid-automerge-status:head={HEAD_SHA}:decision=Blocked:key={legacy_key} -->"
+        )
+        c_legacy = FakeClient(
+            pages={
+                "repos/refineid/android/issues/55/comments": [
+                    {"id": 703, "user": {"login": policy["app_bot_login"]}, "body": legacy_blocked_body}
+                ]
+            },
+            write_handlers={
+                ("PATCH", "repos/refineid/android/issues/comments/703"): {"id": 703},
+                ("POST", "repos/refineid/android/labels"): {},
+                ("POST", "repos/refineid/android/issues/55/labels"): [],
+                ("DELETE", "repos/refineid/android/issues/55/labels/dependency-failed"): None,
+            },
+        )
+        o_legacy = dr.apply_decision(c_legacy, policy, res_review, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_legacy.result.applied_action, "updated alert comment (no re-ping)")
+
+        c_legacy_changed = FakeClient(
+            pages={
+                "repos/refineid/android/issues/55/comments": [
+                    {"id": 703, "user": {"login": policy["app_bot_login"]}, "body": legacy_blocked_body}
+                ]
+            },
+            write_handlers={
+                ("POST", "repos/refineid/android/issues/55/comments"): {"id": 704},
+                ("POST", "repos/refineid/android/labels"): {},
+                ("POST", "repos/refineid/android/issues/55/labels"): [],
+                ("DELETE", "repos/refineid/android/issues/55/labels/dependency-failed"): None,
+            },
+        )
+        o_legacy_changed = dr.apply_decision(
+            c_legacy_changed,
+            policy,
+            dataclasses.replace(res_review, deps=dep_jni_next),
+            0,
+            set(),
+            now_utc=NOW_UTC,
+        )
+        self.assertEqual(o_legacy_changed.result.applied_action, "alerted maintainer")
+        self.assertIn(
+            ("POST", "repos/refineid/android/issues/55/comments"),
+            [(m, p) for m, p, _ in c_legacy_changed.writes],
+        )
 
 
 if __name__ == "__main__":
