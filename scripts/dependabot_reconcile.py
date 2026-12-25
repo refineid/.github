@@ -100,8 +100,34 @@ REBASE_STATE_RE = re.compile(r"<!-- refineid-automerge-rebase-state:(\{.*?\}) --
 STATUS_MARKER_PREFIX = "<!-- refineid-automerge-status:"
 STATUS_MARKER_RE = re.compile(
     r"<!-- refineid-automerge-status:head=(?P<head>[0-9a-f]{40,64}):decision=(?P<decision>[A-Za-z]+)"
-    r"(?::(?P<kind>key|reasons)=(?P<digest>[0-9a-f]{12}))? -->"
+    r"(?::(?P<kind>key|reasons)=(?P<digest>[0-9a-f]{12}))?"
+    r"(?::deps=(?P<deps>[0-9a-f]{12}))? -->"
 )
+SETUP_FAILURE_STEP_NAMES: frozenset[str] = frozenset(
+    {
+        "Set up job",
+        "Check out pull request",
+        "Check out refineid-android",
+        "Set up JDK",
+        "Set up JDK for the EU DSS validation gate",
+        "Set up Gradle",
+        "Cache EU DSS validator jars",
+        "Cache Android NDK",
+        "Restore cached Android NDK (pull request)",
+        "Install system dependencies",
+        "Install cargo-audit",
+        "Install cargo-vet",
+        "Install cargo-ndk",
+        "Install the pinned Android SDK platform and NDK",
+        "Install the Rust Android target",
+        "Rust cache",
+        "Show Rust toolchain",
+    }
+)
+KNOWN_ACTIONS_CONCLUSIONS: frozenset[str] = frozenset(
+    {"success", "skipped", "neutral", "failure", "timed_out", "cancelled"}
+)
+STALE_NOT_STARTED_GRACE_MINUTES = 15
 STALE_DIAGNOSTIC_PREFIXES = (
     "pr_base_behind_main:",
     "pr_commit_parent_behind_main:",
@@ -2619,6 +2645,7 @@ def evaluate_pr(
     latest_run_id: int | None = None
     latest_run_attempt: int | None = None
     latest_run_started_at: str | None = None
+    earliest_failed_run_created_at: str | None = None
     if wf_id is None:
         blocked_reasons.append(f"verifier_workflow_missing:{wf_path}")
     else:
@@ -2644,8 +2671,43 @@ def evaluate_pr(
             if status != "completed":
                 waiting_reasons.append(f"verifier_run_pending:{status}")
             elif conclusion != "success":
-                blocked_reasons.append(f"verifier_run_{conclusion}")
-                failed_run_url = run_url
+                setup_failure: str | None = None
+                if conclusion in ("failure", "timed_out", "cancelled"):
+                    try:
+                        failed_jobs = client.paginate_envelope(
+                            f"repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs",
+                            "jobs",
+                        )
+                    except RateLimitError:
+                        raise
+                    except (GitHubApiError, PaginationLimitError):
+                        failed_jobs = []
+                    if failed_jobs:
+                        required_jobs = set(eco_cfg["required_jobs"])
+                        step_re = compile_step_sha_pattern(str(eco_cfg["step_sha_pattern"]), object_format)
+                        setup_failure = _classify_setup_failure(failed_jobs, required_jobs, step_re)
+                if setup_failure is not None:
+                    waiting_reasons.append(setup_failure)
+                    failed_run_url = run_url
+                    matching_failed_times: list[dt.datetime] = []
+                    for r_item in runs:
+                        if (
+                            _select_latest_verifier_run([r_item], repo, head_ref, head_sha, pr_number)
+                            is not None
+                            and r_item.get("status") == "completed"
+                            and r_item.get("conclusion") in ("failure", "timed_out", "cancelled")
+                        ):
+                            ts_raw = r_item.get("created_at") or r_item.get("run_started_at")
+                            ts_dt = _parse_iso_utc(ts_raw)
+                            if ts_dt is not None:
+                                matching_failed_times.append(ts_dt)
+                    if matching_failed_times:
+                        earliest_failed_run_created_at = min(matching_failed_times).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"
+                        )
+                else:
+                    blocked_reasons.append(f"verifier_run_{conclusion}")
+                    failed_run_url = run_url
             else:
                 jobs = client.paginate_envelope(
                     f"repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt}/jobs",
@@ -2847,7 +2909,10 @@ def evaluate_pr(
     ]
     active_ci_waiting = [r for r in non_vet_waiting if r.startswith("verifier_run_pending:")]
     not_started_waiting = [r for r in non_vet_waiting if r == "verifier_run_not_started"]
-    if not blocked_reasons and (unknown_reasons or active_ci_waiting or not_started_waiting):
+    setup_failure_waiting = [r for r in non_vet_waiting if r.startswith("verifier_setup_failure:")]
+    if not blocked_reasons and (
+        unknown_reasons or active_ci_waiting or not_started_waiting or setup_failure_waiting
+    ):
         persistent_hours = int(policy.get("persistent_unknown_hours", 24))
         now = now_utc or dt.datetime.now(dt.timezone.utc)
         candidate_ages: list[float] = []
@@ -2867,6 +2932,17 @@ def evaluate_pr(
             )
             if ci_ref_time is not None:
                 candidate_ages.append((now - ci_ref_time).total_seconds() / 3600.0)
+        if setup_failure_waiting:
+            # Anchor setup-failure age to the earliest failed run creation time on this head
+            # so reruns / extra attempts cannot reset the 24-hour escalation clock.
+            setup_ref_time = (
+                _parse_iso_utc(earliest_failed_run_created_at)
+                or _parse_iso_utc(latest_run_started_at)
+                or _parse_iso_utc(commit_date)
+                or _parse_iso_utc(pr.get("updated_at"))
+            )
+            if setup_ref_time is not None:
+                candidate_ages.append((now - setup_ref_time).total_seconds() / 3600.0)
         if candidate_ages:
             max_age = max(candidate_ages)
             if max_age >= persistent_hours:
@@ -2902,6 +2978,32 @@ def evaluate_pr(
                 f"vet_store_updated_on_main:{(old_vet_sha or 'none')[:12]}!={new_vet_sha[:12]}"
             )
 
+    # 7c. If a completed pre-verification setup failure (or an older unstarted PR) is also behind main,
+    # rebase onto current main so a fresh verification run triggers automatically without alerting.
+    stale_recovery_needed = False
+    if (
+        not blocked_reasons
+        and not unknown_reasons
+        and not has_human_hold
+        and not vet_refresh_needed
+        and stale_reasons
+        and waiting_reasons
+    ):
+        if all(r.startswith("verifier_setup_failure:") for r in waiting_reasons):
+            stale_recovery_needed = True
+        elif waiting_reasons == ["verifier_run_not_started"]:
+            now = now_utc or dt.datetime.now(dt.timezone.utc)
+            # Require both commit timestamp and PR update timestamp to be present and past the grace
+            # window so a freshly pushed old commit (or missing metadata) never races webhook dispatch.
+            commit_dt = _parse_iso_utc(commit_date)
+            updated_dt = _parse_iso_utc(pr.get("updated_at"))
+            if (
+                commit_dt is not None
+                and updated_dt is not None
+                and (now - max(commit_dt, updated_dt)) >= dt.timedelta(minutes=STALE_NOT_STARTED_GRACE_MINUTES)
+            ):
+                stale_recovery_needed = True
+
     # 8. Combine ALL observations: definite Blocked outranks Unknown (`mergeable: null`),
     # and pending verification or upstream cargo-vet waits settle before sending a Review alert.
     all_reasons = tuple(blocked_reasons + unknown_reasons + review_reasons + waiting_reasons + stale_reasons)
@@ -2914,12 +3016,17 @@ def evaluate_pr(
     elif vet_refresh_needed:
         decision = Decision.STALE
         next_action = "Request Dependabot rebase to re-check updated cargo-vet store"
+    elif stale_recovery_needed:
+        decision = Decision.STALE
+        next_action = "Request Dependabot rebase to retry verification on current main"
     elif waiting_reasons:
         decision = Decision.WAITING
         if waiting_reasons == ["waiting_for_vet"]:
             next_action = "Wait silently for upstream cargo-vet audits"
         elif all(r.startswith("waiting_for_cooldown_supersede:") for r in waiting_reasons):
             next_action = "Wait silently for Dependabot to supersede after cooldown"
+        elif all(r.startswith("verifier_setup_failure:") for r in waiting_reasons):
+            next_action = "Wait silently on transient pre-verification CI setup failure"
         else:
             next_action = "Wait for verification run to complete"
     elif review_reasons:
@@ -3025,6 +3132,66 @@ def _alert_reasons(reasons: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(rendered) if rendered else reasons
 
 
+def _classify_setup_failure(
+    jobs: list[dict[str, Any]],
+    required_jobs: set[str],
+    step_re: re.Pattern[str],
+) -> str | None:
+    """Return `verifier_setup_failure:<step>` only if every failed job is a required job that died strictly in an allowlisted pre-verification setup step before a strictly skipped SHA marker."""
+    if not jobs:
+        return None
+    bad_jobs: list[dict[str, Any]] = []
+    for j in jobs:
+        jc = str(j.get("conclusion") or "")
+        if jc not in KNOWN_ACTIONS_CONCLUSIONS:
+            return None
+        if jc in ("failure", "timed_out", "cancelled"):
+            bad_jobs.append(j)
+    if not bad_jobs:
+        return None
+    matched_steps: list[str] = []
+    for job in bad_jobs:
+        if str(job.get("name", "")) not in required_jobs:
+            return None
+        steps = job.get("steps") or []
+        if not steps:
+            return None
+        marker_numbers: list[int] = []
+        for s in steps:
+            sc = str(s.get("conclusion") or "")
+            if sc not in KNOWN_ACTIONS_CONCLUSIONS:
+                return None
+            if step_re.fullmatch(str(s.get("name", ""))):
+                if sc != "skipped":
+                    return None
+                snum = s.get("number")
+                if not isinstance(snum, int) or isinstance(snum, bool):
+                    return None
+                marker_numbers.append(snum)
+        if len(marker_numbers) != 1:
+            return None
+        marker_num = marker_numbers[0]
+        failing_steps = [
+            s
+            for s in steps
+            if str(s.get("conclusion") or "") in ("failure", "timed_out", "cancelled")
+        ]
+        if not failing_steps:
+            return None
+        for s in failing_steps:
+            sname = str(s.get("name", ""))
+            snum = s.get("number")
+            if not isinstance(snum, int) or isinstance(snum, bool) or snum >= marker_num:
+                return None
+            if sname not in SETUP_FAILURE_STEP_NAMES:
+                return None
+            if sname not in matched_steps:
+                matched_steps.append(sname)
+    if not matched_steps:
+        return None
+    return f"verifier_setup_failure:{matched_steps[0]}"
+
+
 def _canonical_alert_reason(reason: str) -> str:
     """Normalize volatile per-sweep diagnostics (like moving base SHAs or elapsed hours) for alert deduplication."""
     for prefix in (
@@ -3035,10 +3202,25 @@ def _canonical_alert_reason(reason: str) -> str:
         "persistent_pending_state:",
         "rebase_stalled:",
         "verifier_run_pending:",
+        "verifier_setup_failure:",
     ):
         if reason.startswith(prefix):
             return prefix[:-1]
     return reason
+
+
+def _deps_key(deps: tuple[DependencyChange, ...]) -> str:
+    dep_key = sorted((d.name, d.version, d.update_type) for d in deps)
+    return hashlib.sha256(
+        json.dumps(dep_key, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+
+
+def _extract_comment_reason_lines(body: str) -> set[str]:
+    return {
+        m.group(1)
+        for m in re.finditer(r"^- `([^`\n]+)`\s*$", body, re.MULTILINE)
+    }
 
 
 def _alert_key(
@@ -3070,20 +3252,22 @@ def _status_marker(
     deps: tuple[DependencyChange, ...] = (),
 ) -> str:
     digest = _alert_key(decision, reasons, deps)
-    return f"{STATUS_MARKER_PREFIX}head={head_sha}:decision={decision.value}:key={digest} -->"
+    deps_digest = _deps_key(deps)
+    return f"{STATUS_MARKER_PREFIX}head={head_sha}:decision={decision.value}:key={digest}:deps={deps_digest} -->"
 
 
 def _latest_status_comment(
     bot_comments: list[dict[str, Any]],
-) -> tuple[dict[str, Any], str, str, str | None] | None:
-    """Return `(comment, head_sha, decision, key_digest)` for the latest bot status comment."""
+) -> tuple[dict[str, Any], str, str, str | None, str | None] | None:
+    """Return `(comment, head_sha, decision, key_digest, deps_digest)` for the latest bot status comment."""
     for c in reversed(bot_comments):
         body = str(c.get("body", ""))
         m = STATUS_MARKER_RE.search(body)
         if not m:
             continue
         key_digest = m.group("digest") if m.group("kind") == "key" else None
-        return c, m.group("head"), m.group("decision"), key_digest
+        deps_digest = m.group("deps")
+        return c, m.group("head"), m.group("decision"), key_digest, deps_digest
     return None
 
 
@@ -3157,6 +3341,7 @@ def apply_decision(
     if result.decision == Decision.WAITING:
         ci_in_flight = any(
             r.startswith("verifier_run_pending:")
+            or r.startswith("verifier_setup_failure:")
             or r
             in (
                 "verifier_run_not_started",
@@ -3379,6 +3564,10 @@ def apply_decision(
 
     if result.decision == Decision.STALE:
         is_vet_refresh = "waiting_for_vet" in result.reasons
+        is_stale_recovery = any(
+            r.startswith("verifier_setup_failure:") or r == "verifier_run_not_started"
+            for r in result.reasons
+        )
         desired_stale_labels = {"waiting-for-vet"} if is_vet_refresh else set()
         # Re-read PR invariants before issuing rebase (prevents rebasing a newly held/closed PR).
         default_branch = str(repo_cfg["default_branch"])
@@ -3411,6 +3600,16 @@ def apply_decision(
                         reasons=result.reasons + tuple(fresh_holds),
                         existing_labels=fresh_labels,
                         applied_action="aborted vet-refresh rebase (human hold added)",
+                    )
+                )
+            if is_stale_recovery:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        reasons=result.reasons + tuple(fresh_holds),
+                        existing_labels=fresh_labels,
+                        applied_action="aborted recovery rebase (human hold added)",
                     )
                 )
             held = dataclasses.replace(
@@ -3449,6 +3648,41 @@ def apply_decision(
                         reasons=result.reasons + ("pre_rebase_verifier_run_changed",),
                         existing_labels=fresh_labels,
                         applied_action="aborted vet-refresh rebase (verifier rerun active)",
+                    )
+                )
+
+        if is_stale_recovery and result.verifier_workflow_id is not None:
+            pre_runs = client.paginate_envelope(
+                f"repos/{repo}/actions/workflows/{result.verifier_workflow_id}/runs?event=pull_request&head_sha={result.head_sha}",
+                "workflow_runs",
+            )
+            pre_latest = _select_latest_verifier_run(
+                pre_runs,
+                repo,
+                result.head_ref or str((fresh_pr.get("head") or {}).get("ref", "")),
+                result.head_sha,
+                pr_number,
+            )
+            run_changed = (
+                (result.verifier_run_id is None and pre_latest is not None)
+                or (
+                    result.verifier_run_id is not None
+                    and (
+                        pre_latest is None
+                        or int(pre_latest["id"]) != result.verifier_run_id
+                        or int(pre_latest.get("run_attempt", 1)) != result.verifier_run_attempt
+                        or pre_latest.get("status") != "completed"
+                    )
+                )
+            )
+            if run_changed:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        reasons=result.reasons + ("pre_rebase_verifier_run_changed",),
+                        existing_labels=fresh_labels,
+                        applied_action="aborted recovery rebase (verifier rerun active)",
                     )
                 )
 
@@ -3495,7 +3729,7 @@ def apply_decision(
                         client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
                     )
                 )
-            if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+            if not is_stale_recovery and (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
                 _sync_bot_labels(
                     client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
                 )
@@ -3535,10 +3769,73 @@ def apply_decision(
                 )
             )
 
-        if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+        if not is_stale_recovery and (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
             _sync_bot_labels(
                 client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
             )
+
+        # Final pre-POST reconfirmation right before issuing `@dependabot rebase` for recovery rebases
+        # to minimize the TOCTOU window after comment pagination/bookkeeping (GitHub comment creation
+        # itself is not atomic with PR/run reads).
+        if is_stale_recovery:
+            recheck_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+            recheck_ineligible, recheck_holds, _, _, recheck_labels = _check_pr_invariants(
+                policy, repo, recheck_pr, fresh_main_sha
+            )
+            recheck_head = str((recheck_pr.get("head") or {}).get("sha", ""))
+            if recheck_ineligible or recheck_head != result.head_sha:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.INELIGIBLE if recheck_ineligible else Decision.UNKNOWN,
+                        reasons=result.reasons + tuple(recheck_ineligible or ["pr_head_changed_before_rebase"]),
+                        applied_action="aborted rebase (PR state changed)",
+                    )
+                )
+            if recheck_holds:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        reasons=result.reasons + tuple(recheck_holds),
+                        existing_labels=recheck_labels,
+                        applied_action="aborted recovery rebase (human hold added)",
+                    )
+                )
+            if result.verifier_workflow_id is not None:
+                recheck_runs = client.paginate_envelope(
+                    f"repos/{repo}/actions/workflows/{result.verifier_workflow_id}/runs?event=pull_request&head_sha={result.head_sha}",
+                    "workflow_runs",
+                )
+                recheck_latest = _select_latest_verifier_run(
+                    recheck_runs,
+                    repo,
+                    result.head_ref or str((recheck_pr.get("head") or {}).get("ref", "")),
+                    result.head_sha,
+                    pr_number,
+                )
+                recheck_changed = (
+                    (result.verifier_run_id is None and recheck_latest is not None)
+                    or (
+                        result.verifier_run_id is not None
+                        and (
+                            recheck_latest is None
+                            or int(recheck_latest["id"]) != result.verifier_run_id
+                            or int(recheck_latest.get("run_attempt", 1)) != result.verifier_run_attempt
+                            or recheck_latest.get("status") != "completed"
+                        )
+                    )
+                )
+                if recheck_changed:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.WAITING,
+                            reasons=result.reasons + ("pre_rebase_verifier_run_changed",),
+                            existing_labels=recheck_labels,
+                            applied_action="aborted recovery rebase (verifier rerun active)",
+                        )
+                    )
 
         # Plain `@dependabot rebase` body first so Dependabot parses it reliably.
         client.request_json(
@@ -3578,13 +3875,19 @@ def _post_alert(
 
     alert_reasons = _alert_reasons(result.reasons)
     alert_key = _alert_key(result.decision, result.reasons, result.deps)
+    deps_digest = _deps_key(result.deps)
     marker = _status_marker(result.head_sha, result.decision, result.reasons, result.deps)
     reason_lines = "\n".join(f"- `{r}`" for r in alert_reasons)
-    run_line = f"\nFailed verification run: {result.failed_run_url}\n" if result.failed_run_url else "\n"
+    action_hint = (
+        "Review and merge, or close."
+        if result.decision == Decision.REVIEW
+        else "Investigate the failure, merge conflict, or stall."
+    )
+    run_block = f"\n\nFailed verification run: {result.failed_run_url}" if result.failed_run_url else ""
     comment_body = (
         f"@{maintainer} Dependabot PR #{pr_number} is **{result.decision.value}** "
-        f"at `{result.head_sha[:12]}` and will not auto-merge.\n"
-        f"{run_line}\nReasons:\n{reason_lines}\n\n{marker}"
+        f"at `{result.head_sha[:12]}` and will not auto-merge. {action_hint}"
+        f"{run_block}\n\nReasons:\n{reason_lines}\n\n{marker}"
     )
 
     bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
@@ -3597,6 +3900,27 @@ def _post_alert(
             or (latest[3] is not None and latest[3] == alert_key)
         )
     )
+    if (
+        not already_notified
+        and latest is not None
+        and latest[2] == Decision.BLOCKED.value
+        and result.decision == Decision.REVIEW
+        and alert_reasons
+    ):
+        prev_reasons = _extract_comment_reason_lines(str(latest[0].get("body", "")))
+        if set(alert_reasons).issubset(prev_reasons):
+            deps_verified = False
+            if latest[4] is not None:
+                deps_verified = latest[4] == deps_digest
+            elif latest[3] is not None:
+                # Reconstruct the legacy `:key=` digest over the recorded Blocked reasons and current deps
+                # to positively prove dependency names, versions, and update types are unchanged.
+                deps_verified = (
+                    _alert_key(Decision.BLOCKED, tuple(sorted(prev_reasons)), result.deps)
+                    == latest[3]
+                )
+            if deps_verified:
+                already_notified = True
 
     if not already_notified:
         client.request_json(
