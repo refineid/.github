@@ -831,33 +831,40 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
             existing_labels=("dependency-failed",),
         )
 
-        # 1. Partial tracker failure recovery: plain `@dependabot rebase` exists without tracker -> recovers tracker, NO second command!
-        c_rec = FakeClient(
+        # 1. Stale PR behind main reserves durable `update-branch` tracking BEFORE issuing `PUT /update-branch`
+        #    (and ignores any legacy rejected `@dependabot rebase` tracker entry on the same head!).
+        legacy_tracker = f"tracking\n{dr.REBASE_STATE_PREFIX}" + json.dumps(
+            {"requests": [{"head": HEAD_SHA, "at": "2026-12-13T01:00:00Z"}]}
+        ) + " -->"
+        c_upd = FakeClient(
             json_map={
                 "repos/refineid/core/pulls/10": _make_pr(labels=[]),
                 "repos/refineid/core/git/ref/heads/main": {"object": {"sha": OTHER_MAIN_SHA}},
             },
             pages={
                 "repos/refineid/core/issues/10/comments": [
-                    {
-                        "id": 500,
-                        "user": {"login": policy["app_bot_login"]},
-                        "body": "@dependabot rebase",
-                        "created_at": "2026-12-13T17:00:00Z",
-                    }
+                    {"id": 500, "user": {"login": policy["app_bot_login"]}, "body": legacy_tracker},
                 ]
             },
-            write_handlers={("POST", "repos/refineid/core/issues/10/comments"): {"id": 501}},
+            write_handlers={
+                ("PATCH", "repos/refineid/core/issues/comments/500"): {"id": 500},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): {"message": "Updating"},
+            },
         )
-        o_rec = dr.apply_decision(c_rec, policy, dataclasses.replace(stale_res, existing_labels=()), 0, set(), now_utc=NOW_UTC)
-        self.assertEqual(o_rec.result.applied_action, "rebase already requested for head")
-        # Only tracker comment posted (NOT a second `@dependabot rebase`!).
-        self.assertEqual(len(c_rec.writes), 1)
-        self.assertIn(dr.REBASE_STATE_PREFIX, (c_rec.writes[0][2] or {}).get("body", ""))
+        o_upd = dr.apply_decision(c_upd, policy, dataclasses.replace(stale_res, existing_labels=()), 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_upd.result.applied_action, "requested PR branch update")
+        # Reservation PATCH happens BEFORE PUT /update-branch!
+        self.assertEqual(c_upd.writes[0][0], "PATCH")
+        self.assertIn('"mode":"update-branch"', (c_upd.writes[0][2] or {}).get("body", ""))
+        self.assertEqual(
+            c_upd.writes[1],
+            ("PUT", "repos/refineid/core/pulls/10/update-branch", {"expected_head_sha": HEAD_SHA}),
+        )
+        self.assertFalse(any((p or {}).get("body") == "@dependabot rebase" for _, _, p in c_upd.writes if isinstance(p, dict)))
 
-        # 2. Stalled rebase with existing `dependency-failed` label escalates WITHOUT deleting `dependency-failed`!
+        # 2. Stalled `update-branch` request with existing `dependency-failed` label escalates WITHOUT deleting `dependency-failed`!
         tracker_body = f"tracking\n{dr.REBASE_STATE_PREFIX}" + json.dumps(
-            {"requests": [{"head": HEAD_SHA, "at": "2026-12-13T01:00:00Z"}]}
+            {"requests": [{"head": HEAD_SHA, "at": "2026-12-13T01:00:00Z", "mode": "update-branch"}]}
         ) + " -->"
         c_stall = FakeClient(
             json_map={
@@ -866,7 +873,6 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
             },
             pages={
                 "repos/refineid/core/issues/10/comments": [
-                    {"id": 500, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase"},
                     {"id": 501, "user": {"login": policy["app_bot_login"]}, "body": tracker_body},
                 ]
             },
@@ -874,36 +880,47 @@ bc = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "safe_lib" }
         )
         o_stall = dr.apply_decision(c_stall, policy, stale_res, 0, set(), now_utc=NOW_UTC)
         self.assertEqual(o_stall.result.decision, dr.Decision.BLOCKED)
-        self.assertTrue(any(r.startswith("rebase_stalled:") for r in o_stall.result.reasons))
-        # Assert NO label DELETE occurred!
+        self.assertTrue(any(r.startswith("branch_update_stalled:") for r in o_stall.result.reasons))
         self.assertFalse(any(m == "DELETE" for m, _, _ in c_stall.writes))
 
-        # 3. Reaching max_rebases_per_pr=3 escalates to BLOCKED (`rebase_limit_exceeded:3`).
-        c_lim = FakeClient(
-            json_map={
-                "repos/refineid/core/pulls/10": _make_pr(head_sha=HEAD_SHA_2, labels=[], assignees=[policy["maintainer"]]),
-                "repos/refineid/core/git/ref/heads/main": {"object": {"sha": OTHER_MAIN_SHA}},
-            },
-            pages={
-                "repos/refineid/core/issues/10/comments": [
-                    {
-                        "id": i,
+        # 3. Reaching max_rebases_per_pr=3 (via commit history OR `update-branch` tracker after rewritten history) escalates to BLOCKED!
+        for lim_case, commits_cnt, tracked_list in [
+            ("commit history budget", 3, []),
+            ("rewritten history tracker budget", 0, [
+                {"head": "1" * 64, "at": "2026-12-13T11:00:00Z", "mode": "update-branch"},
+                {"head": "2" * 64, "at": "2026-12-13T12:00:00Z", "mode": "update-branch"},
+                {"head": "3" * 64, "at": "2026-12-13T13:00:00Z", "mode": "update-branch"},
+            ]),
+        ]:
+            with self.subTest(case=lim_case):
+                comments = []
+                if tracked_list:
+                    comments.append({
+                        "id": 501,
                         "user": {"login": policy["app_bot_login"]},
-                        "body": "@dependabot rebase",
-                        "created_at": f"2026-12-13T1{i}:00:00Z",
-                    }
-                    for i in (1, 2, 3)
-                ]
-            },
-            write_handlers={
-                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 4},
-                ("POST", "repos/refineid/core/labels"): {},
-                ("POST", "repos/refineid/core/issues/10/labels"): [],
-            },
-        )
-        o_lim = dr.apply_decision(c_lim, policy, dataclasses.replace(stale_res, head_sha=HEAD_SHA_2, existing_labels=()), 0, set(), now_utc=NOW_UTC)
-        self.assertEqual(o_lim.result.decision, dr.Decision.BLOCKED)
-        self.assertIn("rebase_limit_exceeded:3", o_lim.result.reasons)
+                        "body": f"tracking\n{dr.REBASE_STATE_PREFIX}{json.dumps({'requests': tracked_list})} -->",
+                    })
+                c_lim = FakeClient(
+                    json_map={
+                        "repos/refineid/core/pulls/10": _make_pr(
+                            head_sha=HEAD_SHA_2, labels=["dependency-failed"], assignees=[policy["maintainer"]]
+                        ),
+                        "repos/refineid/core/git/ref/heads/main": {"object": {"sha": OTHER_MAIN_SHA}},
+                    },
+                    pages={"repos/refineid/core/issues/10/comments": comments},
+                    write_handlers={("POST", "repos/refineid/core/issues/10/comments"): {"id": 4}},
+                )
+                o_lim = dr.apply_decision(
+                    c_lim,
+                    policy,
+                    dataclasses.replace(stale_res, head_sha=HEAD_SHA_2, branch_update_commits=commits_cnt),
+                    0,
+                    set(),
+                    now_utc=NOW_UTC,
+                )
+                self.assertEqual(o_lim.result.decision, dr.Decision.BLOCKED)
+                self.assertIn("branch_update_limit_exceeded:3", o_lim.result.reasons)
+                self.assertFalse(any(m == "DELETE" for m, _, _ in c_lim.writes))
 
     # --- P2-8, P2-10, P2-14, P2-15, P2-16, & Restored Regressions ---
 
@@ -2056,12 +2073,13 @@ jobs:
         self.assertEqual(c_same.writes, [])
         self.assertIsNone(o_same.result.applied_action)
 
-        # 3. `supply-chain` tree SHA changes on main (refresh-vet-imports landed) -> STALE -> posts `@dependabot rebase`
-        #    while preserving `waiting-for-vet` and clearing stale `dependency-review`!
+        # 3. `supply-chain` tree SHA changes on main (refresh-vet-imports landed) -> STALE -> calls `PUT /update-branch`
+        #    while preserving `waiting-for-vet` and clearing stale `dependency-review` AFTER PUT succeeds!
         c_upd, pr_upd = _make_unvetted_client(
             labels=["waiting-for-vet", "dependency-review"],
             write_handlers={
                 ("DELETE", "repos/refineid/core/issues/10/labels/dependency-review"): None,
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): {"message": "Updating"},
                 ("POST", "repos/refineid/core/issues/10/comments"): {"id": 500},
             },
         )
@@ -2077,48 +2095,42 @@ jobs:
         self.assertIn("waiting_for_vet", r_upd.reasons)
         self.assertTrue(any(r.startswith("vet_store_updated_on_main:") for r in r_upd.reasons))
         o_upd = dr.apply_decision(c_upd, policy, r_upd, 0, set(), now_utc=NOW_UTC)
-        self.assertEqual(o_upd.result.applied_action, "posted @dependabot rebase")
+        self.assertEqual(o_upd.result.applied_action, "requested PR branch update")
         self.assertIn(("DELETE", "repos/refineid/core/issues/10/labels/dependency-review"), [(m, p) for m, p, _ in c_upd.writes])
-        self.assertIn(("POST", "repos/refineid/core/issues/10/comments", {"body": "@dependabot rebase"}), c_upd.writes)
+        self.assertIn(("PUT", "repos/refineid/core/pulls/10/update-branch", {"expected_head_sha": HEAD_SHA}), c_upd.writes)
         self.assertFalse(any(p.endswith("/waiting-for-vet") for _, p, _ in c_upd.writes))
+        self.assertFalse(any((p or {}).get("body") == "@dependabot rebase" for _, _, p in c_upd.writes if isinstance(p, dict)))
 
-        # 4. Vet-refresh rebase hitting max_rebases stays quiet WAITING instead of escalating to BLOCKED!
+        # 4. Vet-refresh branch update hitting max_rebases stays quiet WAITING instead of escalating to BLOCKED!
         c_lim, _ = _make_unvetted_client(labels=["waiting-for-vet"])
         c_lim.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
-        c_lim.pages["repos/refineid/core/issues/10/comments"] = [
-            {"id": 1, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-01T00:00:00Z"},
-            {"id": 2, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-08T00:00:00Z"},
-            {"id": 3, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-10T00:00:00Z"},
-            {
-                "id": 4,
-                "user": {"login": policy["app_bot_login"]},
-                "body": 'Dependabot rebase tracking: 3 request(s) issued.\n\n<!-- refineid-automerge-rebase-state:{"requests":[{"at":"2026-12-01T00:00:00Z","head":"' + ("1" * 64) + '"},{"at":"2026-12-08T00:00:00Z","head":"' + ("2" * 64) + '"},{"at":"2026-12-10T00:00:00Z","head":"' + ("3" * 64) + '"}]} -->',
-            },
-        ]
+        c_lim.pages["repos/refineid/core/issues/10/comments"] = []
         o_lim = dr.apply_decision(
-            c_lim, policy, dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",)), 0, set(), now_utc=NOW_UTC
+            c_lim,
+            policy,
+            dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",), branch_update_commits=3),
+            0,
+            set(),
+            now_utc=NOW_UTC,
         )
         self.assertEqual(o_lim.result.decision, dr.Decision.WAITING)
-        self.assertEqual(o_lim.result.applied_action, "vet-refresh rebase budget reached (waiting silently)")
+        self.assertEqual(o_lim.result.applied_action, "vet-refresh branch-update budget reached (waiting silently)")
         self.assertEqual(c_lim.writes, [])
 
-        # 4b. Expired same-head vet-refresh rebase stays silent WAITING instead of escalating to BLOCKED!
-        c_exp, _ = _make_unvetted_client(labels=["waiting-for-vet"])
-        c_exp.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": OTHER_MAIN_SHA}}
-        c_exp.pages["repos/refineid/core/issues/10/comments"] = [
-            {"id": 10, "user": {"login": policy["app_bot_login"]}, "body": "@dependabot rebase", "created_at": "2026-12-01T00:00:00Z"},
-            {
-                "id": 11,
-                "user": {"login": policy["app_bot_login"]},
-                "body": 'Dependabot rebase tracking: 1 request(s) issued.\n\n<!-- refineid-automerge-rebase-state:{"requests":[{"at":"2026-12-01T00:00:00Z","head":"' + HEAD_SHA + '"}]} -->',
-            },
-        ]
-        o_exp = dr.apply_decision(
-            c_exp, policy, dataclasses.replace(r_upd, existing_labels=("waiting-for-vet",)), 0, set(), now_utc=NOW_UTC
+        # 4b. Vet-refresh when main has not advanced yet stays silent WAITING instead of escalating to BLOCKED!
+        c_same_main, _ = _make_unvetted_client(labels=["waiting-for-vet"])
+        c_same_main.json_map["repos/refineid/core/git/ref/heads/main"] = {"object": {"sha": MAIN_SHA}}
+        c_same_main.pages["repos/refineid/core/issues/10/comments"] = []
+        r_aged_only = dataclasses.replace(
+            r_upd,
+            reasons=("waiting_for_vet", "vet_run_aged_for_rerun_refresh"),
+            checked_base_sha=MAIN_SHA,
+            existing_labels=("waiting-for-vet",),
         )
+        o_exp = dr.apply_decision(c_same_main, policy, r_aged_only, 0, set(), now_utc=NOW_UTC)
         self.assertEqual(o_exp.result.decision, dr.Decision.WAITING)
-        self.assertEqual(o_exp.result.applied_action, "rebase already requested for head")
-        self.assertEqual(c_exp.writes, [])
+        self.assertEqual(o_exp.result.applied_action, "waiting for main to advance before branch update")
+        self.assertEqual(c_same_main.writes, [])
 
         # 5. Human hold added before vet-refresh rebase aborts silently as WAITING (zero Review alert email!).
         c_hold, _ = _make_unvetted_client(labels=["waiting-for-vet", "hold"])
@@ -2841,9 +2853,10 @@ checksum = "{CKSUM_SERDE_OLD}"
         self.assertEqual(c_wait.writes, [])
         self.assertIsNone(o_wait.result.applied_action)
 
-        # 2. Same setup outage when main has moved -> STALE -> bounded @dependabot rebase triggers fresh CI!
+        # 2. Same setup outage when main has moved -> STALE -> bounded `PUT /update-branch` triggers fresh CI!
         c_stale, pr_stale = _make_android_failed_client(base_sha=OTHER_MAIN_SHA, commit_parent=OTHER_MAIN_SHA)
         c_stale.write_handlers = {
+            ("PUT", "repos/refineid/android/pulls/55/update-branch"): {"message": "Updating"},
             ("POST", "repos/refineid/android/issues/55/comments"): {"id": 500},
         }
         r_stale = dr.evaluate_pr(
@@ -2852,8 +2865,8 @@ checksum = "{CKSUM_SERDE_OLD}"
         )
         self.assertEqual(r_stale.decision, dr.Decision.STALE)
         o_stale = dr.apply_decision(c_stale, policy, r_stale, 0, set(), now_utc=NOW_UTC)
-        self.assertEqual(o_stale.result.applied_action, "posted @dependabot rebase")
-        self.assertIn(("POST", "repos/refineid/android/issues/55/comments", {"body": "@dependabot rebase"}), c_stale.writes)
+        self.assertEqual(o_stale.result.applied_action, "requested PR branch update")
+        self.assertIn(("PUT", "repos/refineid/android/pulls/55/update-branch", {"expected_head_sha": HEAD_SHA}), c_stale.writes)
 
         # 2b. Human hold prevents setup-recovery rebase and stays WAITING quietly.
         c_hold, pr_hold = _make_android_failed_client(
@@ -3972,6 +3985,341 @@ checksum = "{CKSUM_SERDE_OLD}"
             for wf_path in wf_list:
                 self.assertNotIn(wf_path, gh_eco["allowed_workflow_files"])
                 self.assertIn(wf_path, gh_eco["excluded_workflow_files"])
+
+    def test_verified_controller_base_merge_commits_and_update_branch_security(self) -> None:
+        policy = _make_test_policy()
+        merge_head_1 = "e1" * 32
+        merge_head_2 = "e2" * 32
+
+        def _bot_merge(sha: str, prev_sha: str, base_sha: str, **overrides: Any) -> dict[str, Any]:
+            c = {
+                "sha": sha,
+                "author": {"login": policy["app_bot_login"]},
+                "committer": {"login": "web-flow"},
+                "parents": [{"sha": prev_sha}, {"sha": base_sha}],
+                "commit": {
+                    "message": "Merge branch 'main' into dependabot/cargo/serde-1.0.220",
+                    "committer": {"date": "2026-12-13T17:05:00Z"},
+                    "verification": {"verified": True},
+                },
+            }
+            c.update(overrides)
+            return c
+
+        # 1. Verified 2-commit PR ([dependabot root, bot Merge branch 'main' into ...]) on live main -> ELIGIBLE!
+        pr_2 = _make_pr(head_sha=merge_head_1, commits=2)
+        c_2, _ = _make_cargo_eligible_client(pr=pr_2, head_sha=merge_head_1)
+        c_2.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+            _bot_merge(merge_head_1, HEAD_SHA, MAIN_SHA),
+        ]
+        r_2 = dr.evaluate_pr(
+            c_2, policy, "refineid/core", pr_2, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_2.decision, dr.Decision.ELIGIBLE, r_2.reasons)
+        self.assertEqual(r_2.branch_update_commits, 1)
+
+        # 2. Verified 3-commit PR ([dependabot, merge_1, merge_2]) where merge_2 merged live main -> ELIGIBLE!
+        pr_3 = _make_pr(head_sha=merge_head_2, commits=3)
+        c_3, _ = _make_cargo_eligible_client(pr=pr_3, head_sha=merge_head_2)
+        c_3.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+            _bot_merge(merge_head_1, HEAD_SHA, OTHER_MAIN_SHA),
+            _bot_merge(merge_head_2, merge_head_1, MAIN_SHA),
+        ]
+        r_3 = dr.evaluate_pr(
+            c_3, policy, "refineid/core", pr_3, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_3.decision, dr.Decision.ELIGIBLE, r_3.reasons)
+        self.assertEqual(r_3.branch_update_commits, 2)
+
+        # 3. Verified base-merge commit behind live main -> STALE (never ELIGIBLE)!
+        c_behind, _ = _make_cargo_eligible_client(pr=pr_2, head_sha=merge_head_1)
+        c_behind.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+            _bot_merge(merge_head_1, HEAD_SHA, OTHER_MAIN_SHA),
+        ]
+        c_behind.tree_blobs[("refineid/core", OTHER_MAIN_SHA, "Cargo.lock")] = ("100644", BLOB_OLD_SHA, VALID_CARGO_LOCK_OLD)
+        r_behind = dr.evaluate_pr(
+            c_behind, policy, "refineid/core", pr_2, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_behind.decision, dr.Decision.STALE, r_behind.reasons)
+        self.assertTrue(any(r.startswith("pr_commit_parent_behind_main:") for r in r_behind.reasons))
+
+        # 4. Security denials: rogue author, unverified sig, bad message, non-linear parent, > 1 + max_rebases -> REVIEW!
+        for case, bad_commit in [
+            ("untrusted author", _bot_merge(merge_head_1, HEAD_SHA, MAIN_SHA, author={"login": "evil-user"})),
+            ("unverified signature", _bot_merge(
+                merge_head_1, HEAD_SHA, MAIN_SHA,
+                commit={"message": "Merge branch 'main' into x", "committer": {"date": "2026-12-13T17:05:00Z"}, "verification": {"verified": False}},
+            )),
+            ("untrusted committer", _bot_merge(merge_head_1, HEAD_SHA, MAIN_SHA, committer={"login": "evil-user"})),
+            ("non-merge headline", _bot_merge(
+                merge_head_1, HEAD_SHA, MAIN_SHA,
+                commit={"message": "Sneaky commit", "committer": {"date": "2026-12-13T17:05:00Z"}, "verification": {"verified": True}},
+            )),
+            ("wrong branch headline", _bot_merge(
+                merge_head_1, HEAD_SHA, MAIN_SHA,
+                commit={"message": "Merge branch 'main' into wrong-branch", "committer": {"date": "2026-12-13T17:05:00Z"}, "verification": {"verified": True}},
+            )),
+            ("non-linear parent", _bot_merge(merge_head_1, OTHER_MAIN_SHA, MAIN_SHA)),
+            ("single parent", _bot_merge(merge_head_1, HEAD_SHA, MAIN_SHA, parents=[{"sha": HEAD_SHA}])),
+        ]:
+            with self.subTest(case=case):
+                c_bad, _ = _make_cargo_eligible_client(pr=pr_2, head_sha=merge_head_1)
+                c_bad.pages["repos/refineid/core/pulls/10/commits"] = [
+                    _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+                    bad_commit,
+                ]
+                r_bad = dr.evaluate_pr(
+                    c_bad, policy, "refineid/core", pr_2, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+                    now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+                )
+                self.assertEqual(r_bad.decision, dr.Decision.REVIEW, f"{case}: {r_bad.reasons}")
+                self.assertIn("multi_commit_pr:2", r_bad.reasons)
+
+        # 4b. Over-budget commit chain (4 base merges when max_rebases=3) -> REVIEW (`multi_commit_pr:5`)!
+        mh3, mh4 = "e3" * 32, "e4" * 32
+        pr_5 = _make_pr(head_sha=mh4, commits=5)
+        c_5, _ = _make_cargo_eligible_client(pr=pr_5, head_sha=mh4)
+        c_5.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+            _bot_merge(merge_head_1, HEAD_SHA, OTHER_MAIN_SHA),
+            _bot_merge(merge_head_2, merge_head_1, OTHER_MAIN_SHA),
+            _bot_merge(mh3, merge_head_2, OTHER_MAIN_SHA),
+            _bot_merge(mh4, mh3, MAIN_SHA),
+        ]
+        r_5 = dr.evaluate_pr(
+            c_5, policy, "refineid/core", pr_5, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_5.decision, dr.Decision.REVIEW, r_5.reasons)
+        self.assertIn("multi_commit_pr:5", r_5.reasons)
+
+        # 4c. Surviving unauthorized file in a 2-commit base-merge PR is caught by Step 4 (`file_outside_allowlist`)!
+        c_evil, _ = _make_cargo_eligible_client(pr=_make_pr(head_sha=merge_head_1, commits=2, changed_files=2), head_sha=merge_head_1)
+        c_evil.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+            _bot_merge(merge_head_1, HEAD_SHA, MAIN_SHA),
+        ]
+        c_evil.pages["repos/refineid/core/pulls/10/files"].append(
+            {"filename": "src/lib.rs", "status": "modified", "changes": 1, "sha": "8" * 64}
+        )
+        r_evil = dr.evaluate_pr(
+            c_evil, policy, "refineid/core", _make_pr(head_sha=merge_head_1, commits=2, changed_files=2),
+            MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101}, now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_evil.decision, dr.Decision.REVIEW, r_evil.reasons)
+        self.assertIn("file_outside_allowlist:src/lib.rs", r_evil.reasons)
+
+        # 5. End-to-end 3-commit interrupted M2 chain ([dependabot root -> bot base merge -> bot [dependabot skip]])
+        #    is recognized as `recovered_interrupted_vet_imports_commit` and escalates unconditionally even if
+        #    branch-update budget is exhausted!
+        vet_skip_commit = {
+            "sha": merge_head_2,
+            "author": {"login": policy["app_bot_login"]},
+            "committer": {"login": "web-flow"},
+            "parents": [{"sha": merge_head_1}],
+            "commit": {
+                "message": dr.CONTROLLER_VET_COMMIT_HEADLINE,
+                "committer": {"date": "2026-12-13T17:10:00Z"},
+                "verification": {"verified": True},
+            },
+        }
+        pr_int3 = _make_pr(head_sha=merge_head_2, commits=3, changed_files=2, assignees=[policy["maintainer"]])
+        c_int3, _ = _make_cargo_eligible_client(pr=pr_int3, head_sha=merge_head_2)
+        c_int3.pages["repos/refineid/core/pulls/10/commits"] = [
+            _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA),
+            _bot_merge(merge_head_1, HEAD_SHA, MAIN_SHA),
+            vet_skip_commit,
+        ]
+        c_int3.pages["repos/refineid/core/pulls/10/files"] = [
+            {"filename": "Cargo.lock", "status": "modified", "changes": 4, "sha": BLOB_NEW_SHA},
+            {"filename": "supply-chain/imports.lock", "status": "modified", "changes": 3, "sha": "7" * 64},
+        ]
+        c_int3.pages["repos/refineid/core/issues/10/comments"] = []
+        c_int3.json_map[f"repos/refineid/core/compare/{merge_head_1}...{merge_head_2}"] = {
+            "files": [{"filename": "supply-chain/imports.lock", "status": "modified"}]
+        }
+        c_int3.write_handlers = {
+            ("POST", "repos/refineid/core/labels"): {},
+            ("POST", "repos/refineid/core/issues/10/labels"): [],
+            ("POST", "repos/refineid/core/issues/10/comments"): {"id": 99},
+        }
+        r_int3 = dr.evaluate_pr(
+            c_int3, policy, "refineid/core", pr_int3, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_int3.decision, dr.Decision.STALE, r_int3.reasons)
+        self.assertIn("recovered_interrupted_vet_imports_commit", r_int3.reasons)
+        o_int3 = dr.apply_decision(
+            c_int3, policy, dataclasses.replace(r_int3, branch_update_commits=3), 0, set(), now_utc=NOW_UTC
+        )
+        self.assertEqual(o_int3.result.decision, dr.Decision.BLOCKED)
+        self.assertIn("branch_update_requires_manual_rebase", o_int3.result.reasons)
+        self.assertFalse(any(p.endswith("/update-branch") for _, p, _ in c_int3.writes))
+
+        # 6. HTTP 422 / 502 / RateLimitError handling on ordinary stale PR carrying `dependency-failed`:
+        #    NEVER deletes `dependency-failed` before PUT succeeds!
+        r_stale_fail = dr.EvaluationResult(
+            repo="refineid/core",
+            pr_number=10,
+            pr_url="https://github.com/refineid/core/pull/10",
+            ecosystem="cargo",
+            head_sha=HEAD_SHA,
+            decision=dr.Decision.STALE,
+            reasons=("pr_base_behind_main:old!=new",),
+            next_action="Update PR branch",
+            existing_labels=("dependency-failed",),
+        )
+
+        # 6a. HTTP 422 followed by concurrent head change -> UNKNOWN, reservation rolled back, no alert, no label DELETE!
+        c_422_race = FakeClient(
+            json_map={"repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}}},
+            json_sequences={
+                "repos/refineid/core/pulls/10": [
+                    _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"]),
+                    _make_pr(head_sha=HEAD_SHA_2, base_sha=MAIN_SHA, labels=["dependency-failed"]),
+                ]
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 601},
+                ("PATCH", "repos/refineid/core/issues/comments/601"): {"id": 601},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): dr.GitHubApiError("PUT", "update-branch", 422, "head mismatch"),
+            },
+        )
+        o_422_race = dr.apply_decision(c_422_race, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_422_race.result.decision, dr.Decision.UNKNOWN)
+        self.assertIn("pr_head_changed_before_update_branch", o_422_race.result.reasons)
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_422_race.writes))
+        self.assertTrue(any(m == "PATCH" and p.endswith("/comments/601") and '"requests":[]' in (pl or {}).get("body", "") for m, p, pl in c_422_race.writes))
+
+        # 6b. HTTP 422 followed by diagnostic GET timeout -> UNKNOWN (not false BLOCKED), no label DELETE!
+        c_422_to = FakeClient(
+            json_map={"repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}}},
+            json_sequences={
+                "repos/refineid/core/pulls/10": [
+                    _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"]),
+                    TimeoutError("timed out"),
+                ]
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 602},
+                ("PATCH", "repos/refineid/core/issues/comments/602"): {"id": 602},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): dr.GitHubApiError("PUT", "update-branch", 422, "unprocessable"),
+            },
+        )
+        o_422_to = dr.apply_decision(c_422_to, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_422_to.result.decision, dr.Decision.UNKNOWN)
+        self.assertIn("branch_update_diagnostic_failed:TimeoutError", o_422_to.result.reasons)
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_422_to.writes))
+
+        # 6c. HTTP 422 followed by diagnostic GET RateLimitError -> propagates!
+        c_422_rl = FakeClient(
+            json_map={"repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}}},
+            json_sequences={
+                "repos/refineid/core/pulls/10": [
+                    _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"]),
+                    dr.RateLimitError("GET", "pulls/10", 429, "rate limit"),
+                ]
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 603},
+                ("PATCH", "repos/refineid/core/issues/comments/603"): {"id": 603},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): dr.GitHubApiError("PUT", "update-branch", 422, "unprocessable"),
+            },
+        )
+        with self.assertRaises(dr.RateLimitError):
+            dr.apply_decision(c_422_rl, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+
+        # 6d. HTTP 422 confirmed merge conflict on ordinary stale PR -> BLOCKED WITHOUT deleting `dependency-failed`!
+        c_422_conf = FakeClient(
+            json_map={"repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}}},
+            json_sequences={
+                "repos/refineid/core/pulls/10": [
+                    _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"], assignees=[policy["maintainer"]]),
+                    _make_pr(base_sha=OTHER_MAIN_SHA, mergeable=False, labels=["dependency-failed"], assignees=[policy["maintainer"]]),
+                ]
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 77},
+                ("PATCH", "repos/refineid/core/issues/comments/77"): {"id": 77},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): dr.GitHubApiError("PUT", "update-branch", 422, "conflict"),
+            },
+        )
+        o_422_conf = dr.apply_decision(c_422_conf, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_422_conf.result.decision, dr.Decision.BLOCKED)
+        self.assertIn("merge_conflict", o_422_conf.result.reasons)
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_422_conf.writes))
+
+        # 6e. Transient HTTP 502 on ordinary stale PR -> UNKNOWN, reservation rolled back, `dependency-failed` preserved!
+        c_502 = FakeClient(
+            json_map={
+                "repos/refineid/core/pulls/10": _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"]),
+                "repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 605},
+                ("PATCH", "repos/refineid/core/issues/comments/605"): {"id": 605},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): dr.GitHubApiError(
+                    "PUT", "update-branch", 502, "Bad Gateway"
+                ),
+            },
+        )
+        o_502 = dr.apply_decision(c_502, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_502.result.decision, dr.Decision.UNKNOWN)
+        self.assertIn("branch_update_error:HTTP_502", o_502.result.reasons)
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_502.writes))
+        self.assertTrue(any(m == "PATCH" and p.endswith("/comments/605") and '"requests":[]' in (pl or {}).get("body", "") for m, p, pl in c_502.writes))
+
+        # 6g. Rate-limited PUT rolls back the reservation best-effort, preserves `dependency-failed`, and re-raises!
+        c_rl_put = FakeClient(
+            json_map={
+                "repos/refineid/core/pulls/10": _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"]),
+                "repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 607},
+                ("PATCH", "repos/refineid/core/issues/comments/607"): {"id": 607},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): dr.RateLimitError(
+                    "PUT", "update-branch", 429, "rate limited"
+                ),
+            },
+        )
+        with self.assertRaises(dr.RateLimitError):
+            dr.apply_decision(c_rl_put, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_rl_put.writes))
+        self.assertTrue(any(m == "PATCH" and p.endswith("/comments/607") and '"requests":[]' in (pl or {}).get("body", "") for m, p, pl in c_rl_put.writes))
+
+        # 6f. Accepted PUT followed by label-sync error STILL has durable reservation already persisted!
+        c_lbl_err = FakeClient(
+            json_map={
+                "repos/refineid/core/pulls/10": _make_pr(base_sha=OTHER_MAIN_SHA, labels=["dependency-failed"]),
+                "repos/refineid/core/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+            },
+            pages={"repos/refineid/core/issues/10/comments": []},
+            write_handlers={
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 606},
+                ("PUT", "repos/refineid/core/pulls/10/update-branch"): {"message": "Updating"},
+                ("DELETE", "repos/refineid/core/issues/10/labels/dependency-failed"): dr.GitHubApiError(
+                    "DELETE", "labels", 500, "boom"
+                ),
+            },
+        )
+        with self.assertRaises(dr.GitHubApiError):
+            dr.apply_decision(c_lbl_err, policy, r_stale_fail, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(c_lbl_err.writes[0][0], "POST")
+        self.assertIn('"mode":"update-branch"', (c_lbl_err.writes[0][2] or {}).get("body", ""))
+        self.assertEqual(c_lbl_err.writes[1][0], "PUT")
 
 
 if __name__ == "__main__":

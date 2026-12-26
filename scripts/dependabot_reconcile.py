@@ -2033,6 +2033,7 @@ class EvaluationResult:
     deps: tuple[DependencyChange, ...] = ()
     existing_labels: tuple[str, ...] = ()
     vet_imports_files: tuple[tuple[str, bytes], ...] = ()
+    branch_update_commits: int = 0
     applied_action: str | None = None
 
 
@@ -2633,7 +2634,9 @@ def evaluate_pr(
     disallow_prerelease = bool(policy["disallow_prerelease"])
     parsed_deps: list[DependencyChange] = []
     commit_date: str | None = None
+    dependabot_commit_date: str | None = None
     commit_parent_sha: str | None = None
+    branch_update_commits = 0
 
     if base_sha != live_main_sha:
         stale_reasons.append(f"pr_base_behind_main:{base_sha[:12]}!={live_main_sha[:12]}")
@@ -2692,67 +2695,118 @@ def evaluate_pr(
     expected_commits = int(pr.get("commits", -1))
     commits = client.paginate(f"repos/{repo}/pulls/{pr_number}/commits")
     recovered_vet_commit = False
+    verified_multi_commit_chain = False
     configured_vet_imports = {
         f"{store}/imports.lock"
         for store in (eco_cfg.get("vet_store_paths") or ["supply-chain"])
     }
+    max_branch_updates = int(policy.get("max_rebases_per_pr", 3))
+
+    def _is_verified_dependabot_root(c0: dict[str, Any]) -> str | None:
+        c0_author = c0.get("author") or {}
+        c0_committer = c0.get("committer") or {}
+        c0_ver = (c0.get("commit") or {}).get("verification") or {}
+        c0_parents = c0.get("parents") or []
+        if (
+            c0_author.get("id") == policy["dependabot_bot_id"]
+            and c0_author.get("login") == policy["dependabot_login"]
+            and c0_committer.get("login") in policy["allowed_committer_logins"]
+            and c0_ver.get("verified") is True
+            and len(c0_parents) == 1
+            and isinstance(c0_parents[0].get("sha"), str)
+            and c0_parents[0]["sha"]
+        ):
+            return str(c0_parents[0]["sha"])
+        return None
+
+    def _is_verified_controller_base_merge(c: dict[str, Any], prev_sha: str) -> str | None:
+        c_author = c.get("author") or {}
+        c_committer = c.get("committer") or {}
+        c_commit = c.get("commit") or {}
+        c_ver = c_commit.get("verification") or {}
+        c_parents = c.get("parents") or []
+        first_line = str(c_commit.get("message", "")).splitlines()[0:1]
+        expected_headline = f"Merge branch '{default_branch}' into {head_ref}"
+        if (
+            head_ref
+            and c_author.get("login") == policy["app_bot_login"]
+            and c_committer.get("login") in policy["allowed_committer_logins"]
+            and c_ver.get("verified") is True
+            and len(c_parents) == 2
+            and c_parents[0].get("sha") == prev_sha
+            and isinstance(c_parents[1].get("sha"), str)
+            and c_parents[1]["sha"]
+            and first_line == [expected_headline]
+        ):
+            return str(c_parents[1]["sha"])
+        return None
+
+    def _is_verified_interrupted_vet_commit(prev_commit: dict[str, Any], c_last: dict[str, Any]) -> bool:
+        if eco_name != "cargo":
+            return False
+        c_author = c_last.get("author") or {}
+        c_committer = c_last.get("committer") or {}
+        c_commit = c_last.get("commit") or {}
+        c_ver = c_commit.get("verification") or {}
+        c_parents = c_last.get("parents") or []
+        c_msg = str(c_commit.get("message", ""))
+        if not (
+            c_author.get("login") == policy["app_bot_login"]
+            and c_committer.get("login") in policy["allowed_committer_logins"]
+            and c_ver.get("verified") is True
+            and len(c_parents) == 1
+            and c_parents[0].get("sha") == prev_commit.get("sha")
+            and c_msg.splitlines()[0:1] == [CONTROLLER_VET_COMMIT_HEADLINE]
+        ):
+            return False
+        try:
+            cmp_resp = client.get_json(f"repos/{repo}/compare/{prev_commit['sha']}...{c_last['sha']}")
+        except RateLimitError:
+            raise
+        except Exception:
+            cmp_resp = None
+        cmp_files = cmp_resp.get("files") if isinstance(cmp_resp, dict) else None
+        return bool(
+            isinstance(cmp_files, list)
+            and cmp_files
+            and all(
+                isinstance(cf, dict)
+                and cf.get("status") == "modified"
+                and str(cf.get("filename", "")) in configured_vet_imports
+                for cf in cmp_files
+            )
+        )
+
     if expected_commits <= 0 or len(commits) != expected_commits:
         unknown_reasons.append(f"commit_count_mismatch:{len(commits)}!={expected_commits}")
     else:
-        # Recognize an interrupted controller-created imports.lock commit so the PR can
-        # recover cleanly via `@dependabot rebase` instead of stranding in manual review.
-        if (
-            eco_name == "cargo"
-            and expected_commits == 2
-            and len(commits) == 2
-            and int(policy["max_commits_per_pr"]) == 1
-        ):
-            c0, c1 = commits[0], commits[1]
-            c0_author = c0.get("author") or {}
-            c0_committer = c0.get("committer") or {}
-            c0_ver = (c0.get("commit") or {}).get("verification") or {}
-            c0_parents = c0.get("parents") or []
-            c1_author = c1.get("author") or {}
-            c1_committer = c1.get("committer") or {}
-            c1_commit = c1.get("commit") or {}
-            c1_ver = c1_commit.get("verification") or {}
-            c1_parents = c1.get("parents") or []
-            c1_msg = str(c1_commit.get("message", ""))
-            if (
-                c0_author.get("id") == policy["dependabot_bot_id"]
-                and c0_author.get("login") == policy["dependabot_login"]
-                and c0_committer.get("login") in policy["allowed_committer_logins"]
-                and c0_ver.get("verified") is True
-                and len(c0_parents) == 1
-                and c1_author.get("login") == policy["app_bot_login"]
-                and c1_committer.get("login") in policy["allowed_committer_logins"]
-                and c1_ver.get("verified") is True
-                and len(c1_parents) == 1
-                and c1_parents[0].get("sha") == c0.get("sha")
-                and c1_msg.splitlines()[0:1] == [CONTROLLER_VET_COMMIT_HEADLINE]
-            ):
-                try:
-                    cmp_resp = client.get_json(f"repos/{repo}/compare/{c0['sha']}...{c1['sha']}")
-                except RateLimitError:
-                    raise
-                except Exception:
-                    cmp_resp = None
-                cmp_files = cmp_resp.get("files") if isinstance(cmp_resp, dict) else None
-                if (
-                    isinstance(cmp_files, list)
-                    and cmp_files
-                    and all(
-                        isinstance(cf, dict)
-                        and cf.get("status") == "modified"
-                        and str(cf.get("filename", "")) in configured_vet_imports
-                        for cf in cmp_files
-                    )
-                ):
-                    recovered_vet_commit = True
-                    commit_parent_sha = str(c0_parents[0].get("sha", "")) or None
-                    stale_reasons.append("recovered_interrupted_vet_imports_commit")
+        # Support strictly verified controller base-branch merge commits (`PUT /pulls/{n}/update-branch`)
+        # and recognize an interrupted controller-created `[dependabot skip]` imports.lock commit.
+        if expected_commits >= 2 and int(policy["max_commits_per_pr"]) == 1:
+            root_parent_sha = _is_verified_dependabot_root(commits[0])
+            if root_parent_sha is not None:
+                tail_is_vet = _is_verified_interrupted_vet_commit(commits[-2], commits[-1])
+                merge_slice = commits[1:-1] if tail_is_vet else commits[1:]
+                if len(merge_slice) <= max_branch_updates:
+                    prev_sha = str(commits[0].get("sha", ""))
+                    last_merged_base: str | None = None
+                    merges_ok = True
+                    for mc in merge_slice:
+                        merged_base = _is_verified_controller_base_merge(mc, prev_sha)
+                        if merged_base is None:
+                            merges_ok = False
+                            break
+                        last_merged_base = merged_base
+                        prev_sha = str(mc.get("sha", ""))
+                    if merges_ok:
+                        verified_multi_commit_chain = True
+                        branch_update_commits = len(merge_slice)
+                        commit_parent_sha = last_merged_base or root_parent_sha
+                        if tail_is_vet:
+                            recovered_vet_commit = True
+                            stale_reasons.append("recovered_interrupted_vet_imports_commit")
 
-        if not recovered_vet_commit:
+        if not verified_multi_commit_chain:
             if expected_commits > int(policy["max_commits_per_pr"]):
                 review_reasons.append(f"multi_commit_pr:{expected_commits}")
             for idx, c in enumerate(commits):
@@ -2773,6 +2827,9 @@ def evaluate_pr(
                     commit_parent_sha = str(parents[0].get("sha", "")) or None
         if commits[-1].get("sha") != head_sha:
             unknown_reasons.append("commit_chain_head_mismatch")
+        first_committer = (commits[0].get("commit") or {}).get("committer") or {}
+        if isinstance(first_committer.get("date"), str):
+            dependabot_commit_date = first_committer["date"]
         last_committer = (commits[-1].get("commit") or {}).get("committer") or {}
         if isinstance(last_committer.get("date"), str):
             commit_date = last_committer["date"]
@@ -3311,7 +3368,11 @@ def evaluate_pr(
             and accounted_declared == {d.name for d in parsed_deps}
         ):
             now = now_utc or dt.datetime.now(dt.timezone.utc)
-            pr_head_time = _parse_iso_utc(commit_date) or _parse_iso_utc(pr.get("created_at"))
+            pr_head_time = (
+                _parse_iso_utc(dependabot_commit_date)
+                or _parse_iso_utc(commit_date)
+                or _parse_iso_utc(pr.get("created_at"))
+            )
             cooldown_days = int(policy.get("cooldown_days", 7))
             grace_days = int(policy.get("cooldown_supersede_grace_days", 12))
             if pr_head_time is not None and (now - pr_head_time) < dt.timedelta(days=grace_days):
@@ -3525,6 +3586,7 @@ def evaluate_pr(
         deps=tuple(parsed_deps),
         existing_labels=raw_labels,
         vet_imports_files=vet_imports_files,
+        branch_update_commits=branch_update_commits,
     )
 
 
@@ -3752,11 +3814,13 @@ def _parse_rebase_tracking(
         except json.JSONDecodeError:
             continue
         if isinstance(data, dict) and isinstance(data.get("requests"), list):
-            reqs = [
-                {"head": str(r["head"]), "at": str(r["at"])}
-                for r in data["requests"]
-                if isinstance(r, dict) and isinstance(r.get("head"), str) and isinstance(r.get("at"), str)
-            ]
+            reqs: list[dict[str, str]] = []
+            for r in data["requests"]:
+                if isinstance(r, dict) and isinstance(r.get("head"), str) and isinstance(r.get("at"), str):
+                    entry: dict[str, str] = {"head": str(r["head"]), "at": str(r["at"])}
+                    if isinstance(r.get("mode"), str) and r["mode"]:
+                        entry["mode"] = str(r["mode"])
+                    reqs.append(entry)
             return int(c["id"]), reqs
     return None, []
 
@@ -3767,7 +3831,7 @@ def _upsert_rebase_tracking(
     pr_number: int,
     comment_id: int | None,
     requests: list[dict[str, str]],
-) -> None:
+) -> int | None:
     payload_json = json.dumps({"requests": requests}, separators=(",", ":"), sort_keys=True)
     body = (
         f"Dependabot rebase tracking: {len(requests)} request(s) issued.\n\n"
@@ -3775,8 +3839,11 @@ def _upsert_rebase_tracking(
     )
     if comment_id is not None:
         client.request_json("PATCH", f"repos/{repo}/issues/comments/{comment_id}", {"body": body})
-    else:
-        client.request_json("POST", f"repos/{repo}/issues/{pr_number}/comments", {"body": body})
+        return comment_id
+    created = client.request_json("POST", f"repos/{repo}/issues/{pr_number}/comments", {"body": body})
+    if isinstance(created, dict) and isinstance(created.get("id"), int):
+        return int(created["id"])
+    return None
 
 
 def apply_decision(
@@ -4296,31 +4363,30 @@ def apply_decision(
                 )
 
         result = dataclasses.replace(result, existing_labels=fresh_labels)
+
+        # Unconditionally escalate interrupted `[dependabot skip]` commits before budget checks:
+        # a base-branch merge cannot drop the unwanted intermediate commit, so manual rebase is required.
+        if "recovered_interrupted_vet_imports_commit" in result.reasons:
+            escalated = dataclasses.replace(
+                result,
+                decision=Decision.BLOCKED,
+                reasons=result.reasons + ("branch_update_requires_manual_rebase",),
+            )
+            return ApplyOutcome(
+                result=_post_alert(
+                    client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                )
+            )
+
+        # Combine verified commit history with durable `update-branch` tracker entries (ignoring
+        # legacy rejected `@dependabot rebase` entries so pre-migration stalled PRs self-heal).
         bot_comments = _app_comments(client, repo, pr_number, app_bot_login)
-        plain_rebases = [
-            c for c in bot_comments if str(c.get("body", "")).strip() == "@dependabot rebase"
-        ]
         track_id, tracked_reqs = _parse_rebase_tracking(bot_comments)
         now = now_utc or dt.datetime.now(dt.timezone.utc)
+        ub_reqs = [r for r in tracked_reqs if r.get("mode") == "update-branch"]
+        total_updates = max(result.branch_update_commits, len(ub_reqs))
 
-        # Recover incomplete tracking when an earlier sweep posted `@dependabot rebase` but tracker write failed.
-        if len(plain_rebases) > len(tracked_reqs):
-            raw_plain_at = plain_rebases[-1].get("created_at")
-            last_tracked_at = tracked_reqs[-1]["at"] if tracked_reqs else ""
-            if (
-                isinstance(raw_plain_at, str)
-                and raw_plain_at
-                and (not result.commit_date or raw_plain_at >= result.commit_date)
-                and raw_plain_at >= last_tracked_at
-                and not any(r["head"] == result.head_sha for r in tracked_reqs)
-            ):
-                tracked_reqs = tracked_reqs + [{"head": result.head_sha, "at": raw_plain_at}]
-                _upsert_rebase_tracking(client, repo, pr_number, track_id, tracked_reqs)
-
-        total_rebases = max(len(plain_rebases), len(tracked_reqs))
-
-        # Check escalation BEFORE clearing managed labels so escalated PRs never lose `dependency-failed`!
-        existing_for_head = [r for r in tracked_reqs if r["head"] == result.head_sha]
+        existing_for_head = [r for r in ub_reqs if r["head"] == result.head_sha]
         if existing_for_head:
             req_time = _parse_iso_utc(existing_for_head[-1]["at"])
             if (
@@ -4331,7 +4397,7 @@ def apply_decision(
                 escalated = dataclasses.replace(
                     result,
                     decision=Decision.BLOCKED,
-                    reasons=result.reasons + (f"rebase_stalled:{result.head_sha[:12]}",),
+                    reasons=result.reasons + (f"branch_update_stalled:{result.head_sha[:12]}",),
                 )
                 return ApplyOutcome(
                     result=_post_alert(
@@ -4347,14 +4413,14 @@ def apply_decision(
                     result=dataclasses.replace(
                         result,
                         decision=Decision.WAITING,
-                        applied_action="rebase already requested for head",
+                        applied_action="branch update already requested for head",
                     )
                 )
             return ApplyOutcome(
-                result=dataclasses.replace(result, applied_action="rebase already requested for head")
+                result=dataclasses.replace(result, applied_action="branch update already requested for head")
             )
 
-        if total_rebases >= max_rebases:
+        if total_updates >= max_rebases:
             if is_vet_refresh:
                 if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
                     _sync_bot_labels(
@@ -4364,13 +4430,13 @@ def apply_decision(
                     result=dataclasses.replace(
                         result,
                         decision=Decision.WAITING,
-                        applied_action="vet-refresh rebase budget reached (waiting silently)",
+                        applied_action="vet-refresh branch-update budget reached (waiting silently)",
                     )
                 )
             escalated = dataclasses.replace(
                 result,
                 decision=Decision.BLOCKED,
-                reasons=result.reasons + (f"rebase_limit_exceeded:{total_rebases}",),
+                reasons=result.reasons + (f"branch_update_limit_exceeded:{total_updates}",),
             )
             return ApplyOutcome(
                 result=_post_alert(
@@ -4378,14 +4444,45 @@ def apply_decision(
                 )
             )
 
-        if not is_stale_recovery and (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
-            _sync_bot_labels(
-                client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
+        fresh_base_sha = str((fresh_pr.get("base") or {}).get("sha", ""))
+        base_is_behind = (
+            fresh_base_sha != fresh_main_sha
+            or (result.checked_base_sha is not None and result.checked_base_sha != fresh_main_sha)
+            or any(
+                r.startswith((
+                    "pr_base_behind_main:",
+                    "pr_commit_parent_behind_main:",
+                    "stale_base:",
+                ))
+                or r == "pre_onboarding_missing_verify_vet"
+                for r in result.reasons
+            )
+        )
+        if not base_is_behind:
+            if is_vet_refresh:
+                if (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+                    _sync_bot_labels(
+                        client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
+                    )
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.WAITING,
+                        applied_action="waiting for main to advance before branch update",
+                    )
+                )
+            escalated = dataclasses.replace(
+                result,
+                decision=Decision.BLOCKED,
+                reasons=result.reasons + ("branch_update_already_up_to_date",),
+            )
+            return ApplyOutcome(
+                result=_post_alert(
+                    client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                )
             )
 
-        # Final pre-POST reconfirmation right before issuing `@dependabot rebase` for recovery rebases
-        # to minimize the TOCTOU window after comment pagination/bookkeeping (GitHub comment creation
-        # itself is not atomic with PR/run reads).
+        # Final pre-PUT reconfirmation right before updating the branch for recovery updates.
         if is_stale_recovery:
             recheck_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
             recheck_ineligible, recheck_holds, _, _, recheck_labels = _check_pr_invariants(
@@ -4398,7 +4495,7 @@ def apply_decision(
                         result,
                         decision=Decision.INELIGIBLE if recheck_ineligible else Decision.UNKNOWN,
                         reasons=result.reasons + tuple(recheck_ineligible or ["pr_head_changed_before_rebase"]),
-                        applied_action="aborted rebase (PR state changed)",
+                        applied_action="aborted branch update (PR state changed)",
                     )
                 )
             if recheck_holds:
@@ -4408,7 +4505,7 @@ def apply_decision(
                         decision=Decision.WAITING,
                         reasons=result.reasons + tuple(recheck_holds),
                         existing_labels=recheck_labels,
-                        applied_action="aborted recovery rebase (human hold added)",
+                        applied_action="aborted recovery branch update (human hold added)",
                     )
                 )
             if result.verifier_workflow_id is not None:
@@ -4442,21 +4539,140 @@ def apply_decision(
                             decision=Decision.WAITING,
                             reasons=result.reasons + ("pre_rebase_verifier_run_changed",),
                             existing_labels=recheck_labels,
-                            applied_action="aborted recovery rebase (verifier rerun active)",
+                            applied_action="aborted recovery branch update (verifier rerun active)",
                         )
                     )
 
-        # Plain `@dependabot rebase` body first so Dependabot parses it reliably.
-        client.request_json(
-            "POST",
-            f"repos/{repo}/issues/{pr_number}/comments",
-            {"body": "@dependabot rebase"},
-        )
+        # Persist a durable reservation BEFORE calling `PUT /update-branch` so an accepted update
+        # can never escape tracking/stall detection if a subsequent step fails. Roll back the
+        # reservation best-effort if the PUT itself is rejected or fails.
         new_reqs = tracked_reqs + [
-            {"head": result.head_sha, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            {"head": result.head_sha, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "update-branch"}
         ]
-        _upsert_rebase_tracking(client, repo, pr_number, track_id, new_reqs)
-        return ApplyOutcome(result=dataclasses.replace(result, applied_action="posted @dependabot rebase"))
+        reserved_track_id = _upsert_rebase_tracking(client, repo, pr_number, track_id, new_reqs)
+
+        def _rollback_reservation(*, suppress_rate_limit: bool = False) -> None:
+            if reserved_track_id is None:
+                return
+            try:
+                _upsert_rebase_tracking(client, repo, pr_number, reserved_track_id, tracked_reqs)
+            except RateLimitError:
+                if not suppress_rate_limit:
+                    raise
+            except Exception:
+                pass
+
+        # Update PR branch server-side via GitHub CAS API (signed by web-flow, triggers CI).
+        # Defer destructive label cleanup until AFTER the PUT is accepted so failure labels
+        # are never stripped on a failed or rejected update attempt.
+        try:
+            client.request_json(
+                "PUT",
+                f"repos/{repo}/pulls/{pr_number}/update-branch",
+                {"expected_head_sha": result.head_sha},
+            )
+        except RateLimitError:
+            _rollback_reservation(suppress_rate_limit=True)
+            raise
+        except GitHubApiError as exc:
+            _rollback_reservation()
+            if exc.status == 422:
+                try:
+                    after_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+                except RateLimitError:
+                    raise
+                except Exception as diag_exc:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.UNKNOWN,
+                            reasons=result.reasons + (f"branch_update_diagnostic_failed:{type(diag_exc).__name__}",),
+                            applied_action="branch update 422 diagnostic failed (retrying)",
+                        )
+                    )
+                after_head = str((after_pr.get("head") or {}).get("sha", "")) if isinstance(after_pr, dict) else ""
+                if not after_head:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.UNKNOWN,
+                            reasons=result.reasons + ("branch_update_diagnostic_incomplete",),
+                            applied_action="branch update 422 diagnostic incomplete (retrying)",
+                        )
+                    )
+                if after_head != result.head_sha:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.UNKNOWN,
+                            reasons=result.reasons + ("pr_head_changed_before_update_branch",),
+                            applied_action="aborted branch update (PR head changed concurrently)",
+                        )
+                    )
+                mergeable_now = after_pr.get("mergeable") if isinstance(after_pr, dict) else None
+                if mergeable_now is None:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.UNKNOWN,
+                            reasons=result.reasons + ("branch_update_mergeable_unknown",),
+                            applied_action="branch update 422 with unknown mergeability (retrying)",
+                        )
+                    )
+                if mergeable_now is False:
+                    escalated = dataclasses.replace(
+                        result,
+                        decision=Decision.BLOCKED,
+                        reasons=result.reasons + ("merge_conflict",),
+                    )
+                    return ApplyOutcome(
+                        result=_post_alert(
+                            client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                        )
+                    )
+                if is_vet_refresh:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.WAITING,
+                            applied_action="branch update rejected (HTTP 422; waiting silently)",
+                        )
+                    )
+                escalated = dataclasses.replace(
+                    result,
+                    decision=Decision.BLOCKED,
+                    reasons=result.reasons + ("branch_update_rejected:422",),
+                )
+                return ApplyOutcome(
+                    result=_post_alert(
+                        client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                    )
+                )
+            if exc.status in (401, 403, 404):
+                escalated = dataclasses.replace(
+                    result,
+                    decision=Decision.BLOCKED,
+                    reasons=result.reasons + (f"branch_update_permission_or_missing:HTTP_{exc.status}",),
+                )
+                return ApplyOutcome(
+                    result=_post_alert(
+                        client, repo, pr_number, maintainer, app_bot_login, escalated, ensured_labels
+                    )
+                )
+            return ApplyOutcome(
+                result=dataclasses.replace(
+                    result,
+                    decision=Decision.UNKNOWN,
+                    reasons=result.reasons + (f"branch_update_error:HTTP_{exc.status or 'unknown'}",),
+                    applied_action="branch update failed transiently",
+                )
+            )
+
+        if not is_stale_recovery and (set(result.existing_labels) & MANAGED_BOT_LABELS) != desired_stale_labels:
+            _sync_bot_labels(
+                client, repo, pr_number, result.existing_labels, desired_stale_labels, ensured_labels
+            )
+        return ApplyOutcome(result=dataclasses.replace(result, applied_action="requested PR branch update"))
 
     if result.decision in (Decision.BLOCKED, Decision.REVIEW):
         return ApplyOutcome(
