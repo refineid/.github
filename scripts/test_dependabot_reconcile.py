@@ -4321,6 +4321,107 @@ checksum = "{CKSUM_SERDE_OLD}"
         self.assertIn('"mode":"update-branch"', (c_lbl_err.writes[0][2] or {}).get("body", ""))
         self.assertEqual(c_lbl_err.writes[1][0], "PUT")
 
+    def test_vet_upstream_quality_triage_needs_local_vet_vs_active_wait(self) -> None:
+        policy = _make_test_policy()
+
+        def _make_triage_client(
+            extra_vet_steps: list[dict[str, Any]],
+            *,
+            extra_check_steps: list[dict[str, Any]] | None = None,
+            labels: list[str] | None = None,
+        ) -> tuple[FakeClient, dict[str, Any]]:
+            pr = _make_pr(
+                labels=labels if labels is not None else ["waiting-for-vet"],
+                assignees=[policy["maintainer"]],
+            )
+            c, _ = _make_cargo_eligible_client(pr=pr)
+            jobs_key = ("repos/refineid/core/actions/runs/9001/attempts/1/jobs", "jobs")
+            c.envelopes[jobs_key] = [
+                {
+                    "name": "verify-cargo",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "success"},
+                        *(extra_check_steps or []),
+                    ],
+                },
+                {
+                    "name": "verify-vet",
+                    "conclusion": "success",
+                    "steps": [
+                        {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"},
+                        *extra_vet_steps,
+                    ],
+                },
+            ]
+            c.pages["repos/refineid/core/issues/10/comments"] = []
+            c.write_handlers = {
+                ("POST", "repos/refineid/core/labels"): {},
+                ("POST", "repos/refineid/core/issues/10/labels"): [],
+                ("DELETE", "repos/refineid/core/issues/10/labels/waiting-for-vet"): None,
+                ("POST", "repos/refineid/core/issues/10/comments"): {"id": 801},
+            }
+            return c, pr
+
+        # 1. `verify-vet` emits succeeded `needs-local-vet` step -> REVIEW with `needs-local-vet` label
+        #    (replaces `waiting-for-vet`, posts one actionable alert, NEVER ELIGIBLE)!
+        detail = "trybuild@1.0.128:never, walkdir@3.1.1:stale:2.3.3"
+        c_nlv, pr_nlv = _make_triage_client([
+            {"name": f"Cargo-vet upstream coverage: needs-local-vet ({detail})", "conclusion": "success"},
+        ])
+        r_nlv = dr.evaluate_pr(
+            c_nlv, policy, "refineid/core", pr_nlv, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_nlv.decision, dr.Decision.REVIEW, r_nlv.reasons)
+        self.assertIn(f"needs_local_vet:{detail}", r_nlv.reasons)
+        self.assertNotIn("waiting_for_vet", r_nlv.reasons)
+        o_nlv = dr.apply_decision(c_nlv, policy, r_nlv, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(o_nlv.result.applied_action, "alerted maintainer")
+        self.assertIn(("DELETE", "repos/refineid/core/issues/10/labels/waiting-for-vet"), [(m, p) for m, p, _ in c_nlv.writes])
+        self.assertIn(("POST", "repos/refineid/core/issues/10/labels", {"labels": ["needs-local-vet"]}), c_nlv.writes)
+        comment_body = [p["body"] for m, path, p in c_nlv.writes if m == "POST" and path.endswith("/comments")][0]
+        self.assertIn("no or stale audits", comment_body)
+        self.assertIn(detail, comment_body)
+
+        # 2. Skipped `needs-local-vet` step (active upstream crate like getrandom/socket2) -> silent WAITING!
+        c_act, pr_act = _make_triage_client([
+            {"name": "Cargo-vet upstream coverage: needs-local-vet ()", "conclusion": "skipped"},
+        ])
+        r_act = dr.evaluate_pr(
+            c_act, policy, "refineid/core", pr_act, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_act.decision, dr.Decision.WAITING, r_act.reasons)
+        self.assertIn("waiting_for_vet", r_act.reasons)
+
+        # 3. Spoofed step on non-verify-vet job OR malformed detail -> ignored cleanly (falls back to WAITING)!
+        for bad_case, vet_steps, check_steps in [
+            (
+                "non-vet job spoof",
+                [],
+                [{"name": f"Cargo-vet upstream coverage: needs-local-vet ({detail})", "conclusion": "success"}],
+            ),
+            (
+                "disallowed characters",
+                [{"name": "Cargo-vet upstream coverage: needs-local-vet (bad`cmd`$())", "conclusion": "success"}],
+                [],
+            ),
+            (
+                "oversized detail",
+                [{"name": f"Cargo-vet upstream coverage: needs-local-vet ({'a' * 181})", "conclusion": "success"}],
+                [],
+            ),
+        ]:
+            with self.subTest(case=bad_case):
+                c_ign, pr_ign = _make_triage_client(vet_steps, extra_check_steps=check_steps)
+                r_ign = dr.evaluate_pr(
+                    c_ign, policy, "refineid/core", pr_ign, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+                    now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+                )
+                self.assertEqual(r_ign.decision, dr.Decision.WAITING, f"{bad_case}: {r_ign.reasons}")
+                self.assertIn("waiting_for_vet", r_ign.reasons)
+
 
 if __name__ == "__main__":
     unittest.main()

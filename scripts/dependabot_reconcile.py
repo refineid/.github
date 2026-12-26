@@ -170,8 +170,15 @@ LABEL_SPECS: dict[str, tuple[str, str]] = {
         "BFD4F2",
         "Dependabot update passed build checks and is waiting for upstream cargo-vet audits",
     ),
+    "needs-local-vet": (
+        "E99695",
+        "Cargo update has unvetted crate(s) with no or stale upstream cargo-vet audits",
+    ),
 }
 MANAGED_BOT_LABELS = frozenset(LABEL_SPECS.keys())
+VET_NEEDS_LOCAL_STEP_RE = re.compile(
+    r"^Cargo-vet upstream coverage: needs-local-vet \((?P<detail>[A-Za-z0-9._:@,+\-/ ]{1,180})\)$"
+)
 
 
 class Decision(str, enum.Enum):
@@ -3101,6 +3108,7 @@ def evaluate_pr(
                 job_shas: dict[str, set[str]] = {}
                 job_counts: collections.Counter[str] = collections.Counter()
                 vet_waiting = False
+                vet_needs_local_details: list[str] = []
                 vet_manifest_shas: set[str] = set()
                 for job in jobs:
                     jname = str(job.get("name", ""))
@@ -3115,7 +3123,13 @@ def evaluate_pr(
                     vet_step_skipped = False
                     for step in job.get("steps") or []:
                         step_conclusion = step.get("conclusion")
-                        sm = step_re.fullmatch(str(step.get("name", "")))
+                        step_name = str(step.get("name", ""))
+                        if jname == "verify-vet" and step_conclusion == "success":
+                            nlm = VET_NEEDS_LOCAL_STEP_RE.fullmatch(step_name)
+                            if nlm:
+                                vet_needs_local_details.append(nlm.group("detail"))
+                                continue
+                        sm = step_re.fullmatch(step_name)
                         if not sm:
                             continue
                         manifest_val = sm.groupdict().get("manifest")
@@ -3212,7 +3226,12 @@ def evaluate_pr(
                                         f"stale_base:{checked_base_sha[:12]}!={live_main_sha[:12]}"
                                     )
                         if vet_waiting and not merge_parents_invalid:
-                            waiting_reasons.append("waiting_for_vet")
+                            if vet_needs_local_details:
+                                review_reasons.append(
+                                    f"needs_local_vet:{'; '.join(sorted(set(vet_needs_local_details)))}"
+                                )
+                            else:
+                                waiting_reasons.append("waiting_for_vet")
 
     # 6. Pre-Eligible freshness confirmation: re-read default branch, full PR invariants, and runs.
     vet_imports_files: tuple[tuple[str, bytes], ...] = ()
@@ -4693,6 +4712,8 @@ def _post_alert(
 ) -> EvaluationResult:
     if result.decision == Decision.BLOCKED:
         desired_labels = {"dependency-failed"}
+    elif any(r.startswith("needs_local_vet:") for r in result.reasons):
+        desired_labels = {"needs-local-vet"}
     elif any(r.startswith("major_update:") for r in result.reasons):
         desired_labels = {"dependency-major"}
     else:
@@ -4703,11 +4724,15 @@ def _post_alert(
     deps_digest = _deps_key(result.deps)
     marker = _status_marker(result.head_sha, result.decision, result.reasons, result.deps)
     reason_lines = "\n".join(f"- `{r}`" for r in alert_reasons)
-    action_hint = (
-        "Review and merge, or close."
-        if result.decision == Decision.REVIEW
-        else "Investigate the failure, merge conflict, or stall."
-    )
+    if result.decision == Decision.REVIEW and any(r.startswith("needs_local_vet:") for r in result.reasons):
+        action_hint = (
+            "Upstream cargo-vet registries have no or stale audits for one or more crates. "
+            "Evaluate locally (audit, dev-criteria/trust policy, or close)."
+        )
+    elif result.decision == Decision.REVIEW:
+        action_hint = "Review and merge, or close."
+    else:
+        action_hint = "Investigate the failure, merge conflict, or stall."
     run_block = f"\n\nFailed verification run: {result.failed_run_url}" if result.failed_run_url else ""
     comment_body = (
         f"@{maintainer} Dependabot PR #{pr_number} is **{result.decision.value}** "
