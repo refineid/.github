@@ -21,18 +21,21 @@ import datetime as dt
 import enum
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
 import tomllib
+import zipfile
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import xml.etree.ElementTree as ET
 
 try:
@@ -122,8 +125,29 @@ SETUP_FAILURE_STEP_NAMES: frozenset[str] = frozenset(
         "Install the Rust Android target",
         "Rust cache",
         "Show Rust toolchain",
+        "Upload refreshed imports.lock artifact",
     }
 )
+VET_ARTIFACT_MAX_ZIP_BYTES = 5 * 1024 * 1024
+VET_ARTIFACT_MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
+VET_ARTIFACT_MAX_FILES = 32
+VET_ARTIFACT_ALLOWED_HOSTS = (
+    ".blob.core.windows.net",
+    ".githubusercontent.com",
+)
+VET_STORE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+CONTROLLER_VET_COMMIT_HEADLINE = "Refresh cargo-vet imports.lock for vetted update [dependabot skip]"
+VET_ARTIFACT_LEGACY_AGE_DAYS = 7
+VET_RERUN_AGED_DAYS = 28
+CREATE_COMMIT_ON_BRANCH_MUTATION = """
+mutation($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) {
+    commit {
+      oid
+    }
+  }
+}
+"""
 KNOWN_ACTIONS_CONCLUSIONS: frozenset[str] = frozenset(
     {"success", "skipped", "neutral", "failure", "timed_out", "cancelled"}
 )
@@ -482,6 +506,22 @@ def validate_policy(policy: Any) -> None:
                         re.compile(p)
                     except re.error as exc:
                         raise PolicyValidationError(f"{ectx}.allowed_file_patterns invalid regex {p!r}: {exc}") from exc
+                if "vet_store_paths" in eco_cfg:
+                    vpaths = eco_cfg.get("vet_store_paths")
+                    if not isinstance(vpaths, list) or not vpaths or not all(isinstance(x, str) and x for x in vpaths):
+                        raise PolicyValidationError(f"{ectx}.vet_store_paths must be a non-empty string list")
+                    if len(set(vpaths)) != len(vpaths):
+                        raise PolicyValidationError(f"{ectx}.vet_store_paths contains duplicate paths")
+                    for vp in vpaths:
+                        parts = vp.split("/")
+                        if (
+                            not VET_STORE_PATH_RE.fullmatch(vp)
+                            or vp.startswith("/")
+                            or vp.endswith("/")
+                            or any(seg in ("", ".", "..") for seg in parts)
+                            or parts[-1] != "supply-chain"
+                        ):
+                            raise PolicyValidationError(f"{ectx}.vet_store_paths invalid relative path: {vp!r}")
 
 
 def parse_version_tuple(
@@ -1857,6 +1897,121 @@ def build_clean_squash_message(
     return title, body
 
 
+class VetArtifactValidationError(ValueError):
+    """Raised when a verify-vet imports.lock artifact fails strict integrity or schema checks."""
+
+
+def verify_vet_imports_artifact(
+    zip_bytes: bytes,
+    expected_checked_merge_sha: str,
+    allowed_store_paths: list[str],
+    expected_manifest_sha: str,
+) -> tuple[tuple[str, bytes], ...]:
+    """Strictly validate a read-only `verify-vet` imports.lock artifact zip in memory."""
+    if not SHA256_RE.fullmatch(expected_manifest_sha):
+        raise VetArtifactValidationError("invalid_expected_manifest_sha")
+    if len(zip_bytes) > VET_ARTIFACT_MAX_ZIP_BYTES:
+        raise VetArtifactValidationError("zip_oversized")
+    allowed_imports = {f"{store}/imports.lock" for store in allowed_store_paths}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    except zipfile.BadZipFile as exc:
+        raise VetArtifactValidationError("bad_zip") from exc
+
+    with zf:
+        all_infos = zf.infolist()
+        if len(all_infos) > VET_ARTIFACT_MAX_FILES:
+            raise VetArtifactValidationError("too_many_files")
+        total_uncompressed = 0
+        members: dict[str, bytes] = {}
+        seen_names: set[str] = set()
+        for info in all_infos:
+            raw_name = info.filename
+            if "\\" in raw_name or raw_name.startswith("/"):
+                raise VetArtifactValidationError(f"unsafe_member_path:{raw_name}")
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise VetArtifactValidationError(f"unsupported_compression:{info.compress_type}")
+            norm_name = raw_name.rstrip("/") if info.is_dir() else raw_name
+            if not norm_name or any(seg in ("", ".", "..") for seg in norm_name.split("/")):
+                raise VetArtifactValidationError(f"unsafe_member_path:{raw_name}")
+            if raw_name in seen_names:
+                raise VetArtifactValidationError(f"duplicate_member:{raw_name}")
+            seen_names.add(raw_name)
+            mode = info.external_attr >> 16
+            fmt = stat.S_IFMT(mode)
+            if fmt == stat.S_IFLNK:
+                raise VetArtifactValidationError(f"symlink_member:{raw_name}")
+            if info.is_dir():
+                if fmt not in (0, stat.S_IFDIR):
+                    raise VetArtifactValidationError(f"special_member:{raw_name}")
+                continue
+            if fmt not in (0, stat.S_IFREG):
+                raise VetArtifactValidationError(f"special_member:{raw_name}")
+            remaining = VET_ARTIFACT_MAX_UNCOMPRESSED_BYTES - total_uncompressed
+            if remaining < 0:
+                raise VetArtifactValidationError("uncompressed_oversized")
+            with zf.open(info, "r") as stream:
+                raw = stream.read(remaining + 1)
+            if len(raw) > remaining:
+                raise VetArtifactValidationError("uncompressed_oversized")
+            total_uncompressed += len(raw)
+            members[raw_name] = raw
+
+    if "manifest.json" not in members:
+        raise VetArtifactValidationError("missing_manifest")
+    manifest_raw = members["manifest.json"]
+    if hashlib.sha256(manifest_raw).hexdigest() != expected_manifest_sha:
+        raise VetArtifactValidationError("manifest_digest_mismatch")
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except Exception as exc:
+        raise VetArtifactValidationError("invalid_manifest_json") from exc
+
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise VetArtifactValidationError("invalid_manifest_schema")
+    if manifest.get("checked_merge_sha") != expected_checked_merge_sha:
+        raise VetArtifactValidationError("checked_merge_sha_mismatch")
+    files_map = manifest.get("files")
+    if not isinstance(files_map, dict):
+        raise VetArtifactValidationError("invalid_manifest_files")
+
+    expected_members = {"manifest.json"} | set(files_map.keys())
+    if set(members.keys()) != expected_members:
+        raise VetArtifactValidationError("member_set_mismatch")
+
+    validated: list[tuple[str, bytes]] = []
+    for rel in sorted(files_map.keys()):
+        expected_sha = files_map[rel]
+        if not isinstance(rel, str) or rel not in allowed_imports:
+            raise VetArtifactValidationError(f"disallowed_import_path:{rel}")
+        if not isinstance(expected_sha, str) or not SHA256_RE.fullmatch(expected_sha):
+            raise VetArtifactValidationError(f"invalid_digest:{rel}")
+        raw = members[rel]
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            raise VetArtifactValidationError(f"digest_mismatch:{rel}")
+        try:
+            doc = tomllib.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise VetArtifactValidationError(f"invalid_imports_toml:{rel}") from exc
+        if not isinstance(doc, dict) or not set(doc.keys()).issubset({"audits", "publisher"}):
+            raise VetArtifactValidationError(f"unexpected_imports_keys:{rel}")
+        validated.append((rel, raw))
+    return tuple(validated)
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def _is_allowed_artifact_redirect(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in VET_ARTIFACT_ALLOWED_HOSTS)
+
+
 @dataclasses.dataclass(frozen=True)
 class EvaluationResult:
     repo: str
@@ -1877,6 +2032,7 @@ class EvaluationResult:
     commit_date: str | None = None
     deps: tuple[DependencyChange, ...] = ()
     existing_labels: tuple[str, ...] = ()
+    vet_imports_files: tuple[tuple[str, bytes], ...] = ()
     applied_action: str | None = None
 
 
@@ -1898,6 +2054,15 @@ class GitHubClient(Protocol):
         self, repo: str, commit_sha: str, entry_path: str, *, expected_type: str | None = None
     ) -> str | None: ...
     def get_crate_version_published_at(self, crate: str, version: str) -> dt.datetime | None: ...
+    def download_artifact_zip(self, repo: str, artifact_id: int) -> bytes: ...
+    def create_commit_on_branch(
+        self,
+        repo: str,
+        branch: str,
+        expected_head_oid: str,
+        headline: str,
+        additions: list[tuple[str, bytes]],
+    ) -> str: ...
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any: ...
@@ -2204,6 +2369,102 @@ class GhCliClient:
         self._crates_io_cache[cache_key] = parsed
         return parsed
 
+    def download_artifact_zip(self, repo: str, artifact_id: int) -> bytes:
+        """Download a GitHub Actions artifact ZIP without leaking Authorization on redirects."""
+        token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        if not token:
+            raise GitHubApiError("GET", f"repos/{repo}/actions/artifacts/{artifact_id}/zip", None, "missing GH_TOKEN")
+        api_path = f"repos/{repo}/actions/artifacts/{artifact_id}/zip"
+        opener = build_opener(_NoRedirectHandler())
+        req = Request(
+            f"https://api.github.com/{api_path}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": CRATES_IO_USER_AGENT,
+            },
+        )
+        redirect_url: str | None = None
+        try:
+            with opener.open(req, timeout=self._timeout_s) as resp:
+                data = resp.read(VET_ARTIFACT_MAX_ZIP_BYTES + 1)
+                if len(data) > VET_ARTIFACT_MAX_ZIP_BYTES:
+                    raise VetArtifactValidationError("zip_oversized")
+                return data
+        except HTTPError as exc:
+            code = exc.code
+            hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+            exc.close()
+            if code in (301, 302, 303, 307, 308):
+                redirect_url = hdrs.get("location")
+            else:
+                rl_rem = int(hdrs["x-ratelimit-remaining"]) if hdrs.get("x-ratelimit-remaining", "").isdigit() else None
+                retry_after = int(hdrs["retry-after"]) if hdrs.get("retry-after", "").isdigit() else None
+                is_rl = code == 429 or (code == 403 and (rl_rem == 0 or retry_after is not None))
+                err_cls = RateLimitError if is_rl else GitHubApiError
+                raise err_cls("GET", api_path, code, f"artifact download HTTP {code}") from exc
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise GitHubApiError("GET", api_path, None, f"artifact redirect network error: {exc}") from exc
+
+        if not redirect_url or not _is_allowed_artifact_redirect(redirect_url):
+            raise VetArtifactValidationError("disallowed_artifact_redirect")
+        blob_req = Request(redirect_url, headers={"User-Agent": CRATES_IO_USER_AGENT})
+        try:
+            with opener.open(blob_req, timeout=self._timeout_s) as resp:
+                if resp.status != 200:
+                    raise GitHubApiError("GET", api_path, resp.status, f"artifact blob HTTP {resp.status}")
+                data = resp.read(VET_ARTIFACT_MAX_ZIP_BYTES + 1)
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise GitHubApiError("GET", api_path, code, f"artifact blob HTTP {code}") from exc
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise GitHubApiError("GET", api_path, None, f"artifact blob network error: {exc}") from exc
+        if len(data) > VET_ARTIFACT_MAX_ZIP_BYTES:
+            raise VetArtifactValidationError("zip_oversized")
+        return data
+
+    def create_commit_on_branch(
+        self,
+        repo: str,
+        branch: str,
+        expected_head_oid: str,
+        headline: str,
+        additions: list[tuple[str, bytes]],
+    ) -> str:
+        """Create a GitHub-signed commit atomically via GraphQL CAS (`expectedHeadOid`)."""
+        payload = {
+            "query": CREATE_COMMIT_ON_BRANCH_MUTATION,
+            "variables": {
+                "input": {
+                    "branch": {
+                        "repositoryNameWithOwner": repo,
+                        "branchName": branch,
+                    },
+                    "expectedHeadOid": expected_head_oid,
+                    "message": {"headline": headline},
+                    "fileChanges": {
+                        "additions": [
+                            {"path": path, "contents": base64.b64encode(raw).decode("ascii")}
+                            for path, raw in additions
+                        ]
+                    },
+                }
+            },
+        }
+        _, _, data = self._run_api("POST", "graphql", payload=payload)
+        if not isinstance(data, dict):
+            raise RuntimeError("GraphQL createCommitOnBranch returned non-object response")
+        if data.get("errors"):
+            raise RuntimeError(f"GraphQL createCommitOnBranch errors: {data['errors']}")
+        oid = (
+            ((data.get("data") or {}).get("createCommitOnBranch") or {}).get("commit") or {}
+        ).get("oid")
+        if not isinstance(oid, str) or not oid:
+            raise RuntimeError(f"GraphQL createCommitOnBranch missing commit oid: {data!r}")
+        return oid
+
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
     ) -> Any:
@@ -2430,27 +2691,86 @@ def evaluate_pr(
     # 3. Commit provenance (full paginated check, exact count, verified bot signature).
     expected_commits = int(pr.get("commits", -1))
     commits = client.paginate(f"repos/{repo}/pulls/{pr_number}/commits")
+    recovered_vet_commit = False
+    configured_vet_imports = {
+        f"{store}/imports.lock"
+        for store in (eco_cfg.get("vet_store_paths") or ["supply-chain"])
+    }
     if expected_commits <= 0 or len(commits) != expected_commits:
         unknown_reasons.append(f"commit_count_mismatch:{len(commits)}!={expected_commits}")
     else:
-        if expected_commits > int(policy["max_commits_per_pr"]):
-            review_reasons.append(f"multi_commit_pr:{expected_commits}")
-        for idx, c in enumerate(commits):
-            c_author = c.get("author") or {}
-            c_committer = c.get("committer") or {}
-            c_commit = c.get("commit") or {}
-            c_ver = c_commit.get("verification") or {}
-            if c_author.get("id") != policy["dependabot_bot_id"] or c_author.get("login") != policy["dependabot_login"]:
-                review_reasons.append(f"commit_{idx}_untrusted_author:{c_author.get('login')}")
-            if c_committer.get("login") not in policy["allowed_committer_logins"]:
-                review_reasons.append(f"commit_{idx}_untrusted_committer:{c_committer.get('login')}")
-            if c_ver.get("verified") is not True:
-                review_reasons.append(f"commit_{idx}_unverified_signature")
-            parents = c.get("parents") or []
-            if len(parents) != 1:
-                review_reasons.append(f"commit_{idx}_not_single_parent")
-            elif idx == 0:
-                commit_parent_sha = str(parents[0].get("sha", "")) or None
+        # Recognize an interrupted controller-created imports.lock commit so the PR can
+        # recover cleanly via `@dependabot rebase` instead of stranding in manual review.
+        if (
+            eco_name == "cargo"
+            and expected_commits == 2
+            and len(commits) == 2
+            and int(policy["max_commits_per_pr"]) == 1
+        ):
+            c0, c1 = commits[0], commits[1]
+            c0_author = c0.get("author") or {}
+            c0_committer = c0.get("committer") or {}
+            c0_ver = (c0.get("commit") or {}).get("verification") or {}
+            c0_parents = c0.get("parents") or []
+            c1_author = c1.get("author") or {}
+            c1_committer = c1.get("committer") or {}
+            c1_commit = c1.get("commit") or {}
+            c1_ver = c1_commit.get("verification") or {}
+            c1_parents = c1.get("parents") or []
+            c1_msg = str(c1_commit.get("message", ""))
+            if (
+                c0_author.get("id") == policy["dependabot_bot_id"]
+                and c0_author.get("login") == policy["dependabot_login"]
+                and c0_committer.get("login") in policy["allowed_committer_logins"]
+                and c0_ver.get("verified") is True
+                and len(c0_parents) == 1
+                and c1_author.get("login") == policy["app_bot_login"]
+                and c1_committer.get("login") in policy["allowed_committer_logins"]
+                and c1_ver.get("verified") is True
+                and len(c1_parents) == 1
+                and c1_parents[0].get("sha") == c0.get("sha")
+                and c1_msg.splitlines()[0:1] == [CONTROLLER_VET_COMMIT_HEADLINE]
+            ):
+                try:
+                    cmp_resp = client.get_json(f"repos/{repo}/compare/{c0['sha']}...{c1['sha']}")
+                except RateLimitError:
+                    raise
+                except Exception:
+                    cmp_resp = None
+                cmp_files = cmp_resp.get("files") if isinstance(cmp_resp, dict) else None
+                if (
+                    isinstance(cmp_files, list)
+                    and cmp_files
+                    and all(
+                        isinstance(cf, dict)
+                        and cf.get("status") == "modified"
+                        and str(cf.get("filename", "")) in configured_vet_imports
+                        for cf in cmp_files
+                    )
+                ):
+                    recovered_vet_commit = True
+                    commit_parent_sha = str(c0_parents[0].get("sha", "")) or None
+                    stale_reasons.append("recovered_interrupted_vet_imports_commit")
+
+        if not recovered_vet_commit:
+            if expected_commits > int(policy["max_commits_per_pr"]):
+                review_reasons.append(f"multi_commit_pr:{expected_commits}")
+            for idx, c in enumerate(commits):
+                c_author = c.get("author") or {}
+                c_committer = c.get("committer") or {}
+                c_commit = c.get("commit") or {}
+                c_ver = c_commit.get("verification") or {}
+                if c_author.get("id") != policy["dependabot_bot_id"] or c_author.get("login") != policy["dependabot_login"]:
+                    review_reasons.append(f"commit_{idx}_untrusted_author:{c_author.get('login')}")
+                if c_committer.get("login") not in policy["allowed_committer_logins"]:
+                    review_reasons.append(f"commit_{idx}_untrusted_committer:{c_committer.get('login')}")
+                if c_ver.get("verified") is not True:
+                    review_reasons.append(f"commit_{idx}_unverified_signature")
+                parents = c.get("parents") or []
+                if len(parents) != 1:
+                    review_reasons.append(f"commit_{idx}_not_single_parent")
+                elif idx == 0:
+                    commit_parent_sha = str(parents[0].get("sha", "")) or None
         if commits[-1].get("sha") != head_sha:
             unknown_reasons.append("commit_chain_head_mismatch")
         last_committer = (commits[-1].get("commit") or {}).get("committer") or {}
@@ -2494,13 +2814,13 @@ def evaluate_pr(
     inspected_ecosystems_blob = False
     cooldown_candidates: list[CargoCooldownDrift] = []
     cooldown_edge_mismatches: list[CargoCooldownEdgeMismatch] = []
+    seen_names: set[str] = set()
 
     if expected_files <= 0 or len(files) != expected_files:
         unknown_reasons.append(f"file_count_mismatch:{len(files)}!={expected_files}")
     else:
         if expected_files > int(policy["max_files_per_pr"]):
             review_reasons.append(f"too_many_changed_files:{expected_files}")
-        seen_names: set[str] = set()
         for f in files:
             fname = str(f.get("filename", ""))
             status = str(f.get("status", ""))
@@ -2558,6 +2878,8 @@ def evaluate_pr(
                             review_reasons.append(f"{fname}:{pr_r}")
             else:
                 patterns = [re.compile(p) for p in eco_cfg.get("allowed_file_patterns") or []]
+                if recovered_vet_commit and fname in configured_vet_imports:
+                    continue
                 if not any(rx.fullmatch(fname) for rx in patterns):
                     review_reasons.append(f"file_outside_allowlist:{fname}")
                 else:
@@ -2644,6 +2966,7 @@ def evaluate_pr(
     checked_merge_sha: str | None = None
     latest_run_id: int | None = None
     latest_run_attempt: int | None = None
+    latest_run_created_at: str | None = None
     latest_run_started_at: str | None = None
     earliest_failed_run_created_at: str | None = None
     if wf_id is None:
@@ -2664,6 +2987,9 @@ def evaluate_pr(
             run_attempt = int(latest.get("run_attempt", 1))
             latest_run_id = run_id
             latest_run_attempt = run_attempt
+            raw_created = latest.get("created_at")
+            if isinstance(raw_created, str) and raw_created:
+                latest_run_created_at = raw_created
             raw_started = latest.get("run_started_at") or latest.get("created_at")
             if isinstance(raw_started, str) and raw_started:
                 latest_run_started_at = raw_started
@@ -2718,6 +3044,7 @@ def evaluate_pr(
                 job_shas: dict[str, set[str]] = {}
                 job_counts: collections.Counter[str] = collections.Counter()
                 vet_waiting = False
+                vet_manifest_shas: set[str] = set()
                 for job in jobs:
                     jname = str(job.get("name", ""))
                     if jname not in required_jobs:
@@ -2734,8 +3061,14 @@ def evaluate_pr(
                         sm = step_re.fullmatch(str(step.get("name", "")))
                         if not sm:
                             continue
+                        manifest_val = sm.groupdict().get("manifest")
                         if step_conclusion == "success":
+                            if jname != "verify-vet" and manifest_val is not None:
+                                blocked_reasons.append(f"unexpected_manifest_on_non_vet_job:{jname}")
+                                continue
                             shas_for_job.add(sm.group("sha"))
+                            if jname == "verify-vet" and manifest_val is not None:
+                                vet_manifest_shas.add(manifest_val)
                         elif jname == "verify-vet" and step_conclusion == "skipped":
                             vet_step_skipped = True
                     if jname == "verify-vet" and not shas_for_job and vet_step_skipped:
@@ -2747,7 +3080,48 @@ def evaluate_pr(
                 if dup_jobs:
                     blocked_reasons.append(f"duplicate_required_jobs:{','.join(dup_jobs)}")
                 elif missing_jobs:
-                    blocked_reasons.append(f"missing_required_jobs:{','.join(missing_jobs)}")
+                    pre_onboarding_recovered = False
+                    if (
+                        eco_name == "cargo"
+                        and missing_jobs == ["verify-vet"]
+                        and not blocked_reasons
+                    ):
+                        other_jobs = sorted(j for j in required_jobs if j != "verify-vet")
+                        if other_jobs and all(len(job_shas.get(j, set())) == 1 for j in other_jobs):
+                            other_shas = {next(iter(job_shas[j])) for j in other_jobs}
+                            if len(other_shas) == 1:
+                                pre_merge_sha = next(iter(other_shas))
+                                merge_commit = client.get_json(f"repos/{repo}/git/commits/{pre_merge_sha}")
+                                parents = [str(p.get("sha", "")) for p in merge_commit.get("parents") or []]
+                                if len(parents) == 2 and parents[1] == head_sha and parents[0] != live_main_sha:
+                                    pre_base_sha = parents[0]
+                                    configured_vet_stores = [
+                                        str(p) for p in (eco_cfg.get("vet_store_paths") or ["supply-chain"])
+                                    ]
+                                    try:
+                                        old_shas = [
+                                            client.get_tree_entry_sha(repo, pre_base_sha, sp, expected_type="tree")
+                                            for sp in configured_vet_stores
+                                        ]
+                                        new_shas = [
+                                            client.get_tree_entry_sha(repo, live_main_sha, sp, expected_type="tree")
+                                            for sp in configured_vet_stores
+                                        ]
+                                    except RateLimitError:
+                                        raise
+                                    except Exception as exc:
+                                        unknown_reasons.append(
+                                            f"pre_onboarding_vet_store_lookup_failed:{type(exc).__name__}"
+                                        )
+                                        pre_onboarding_recovered = True
+                                    else:
+                                        if all(s is not None for s in new_shas) and any(s is None for s in old_shas):
+                                            checked_merge_sha = pre_merge_sha
+                                            checked_base_sha = pre_base_sha
+                                            stale_reasons.append("pre_onboarding_missing_verify_vet")
+                                            pre_onboarding_recovered = True
+                    if not pre_onboarding_recovered:
+                        blocked_reasons.append(f"missing_required_jobs:{','.join(missing_jobs)}")
                 else:
                     checked_jobs = (
                         sorted(j for j in required_jobs if j != "verify-vet")
@@ -2784,6 +3158,7 @@ def evaluate_pr(
                             waiting_reasons.append("waiting_for_vet")
 
     # 6. Pre-Eligible freshness confirmation: re-read default branch, full PR invariants, and runs.
+    vet_imports_files: tuple[tuple[str, bytes], ...] = ()
     if not (blocked_reasons or unknown_reasons or review_reasons or waiting_reasons or stale_reasons):
         fresh_ref = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
         fresh_main_sha = str((fresh_ref.get("object") or {}).get("sha", ""))
@@ -2835,6 +3210,71 @@ def evaluate_pr(
                 or fresh_latest.get("conclusion") != "success"
             ):
                 waiting_reasons.append("verifier_rerun_changed_during_evaluation")
+
+    # 6a. For Cargo PRs gated by verify-vet, strictly validate the manifest-SHA-bound imports.lock artifact.
+    if (
+        eco_name == "cargo"
+        and "verify-vet" in set(eco_cfg["required_jobs"])
+        and checked_merge_sha is not None
+        and latest_run_id is not None
+        and latest_run_attempt is not None
+        and not (blocked_reasons or unknown_reasons or review_reasons or waiting_reasons or stale_reasons)
+    ):
+        if len(vet_manifest_shas) > 1:
+            blocked_reasons.append("vet_imports_manifest_ambiguous")
+        elif not vet_manifest_shas:
+            # Pre-rollout verifier run before manifest-bound artifacts were emitted -> bounded recovery via rebase.
+            stale_reasons.append("vet_imports_artifact_expired_or_legacy")
+        else:
+            expected_manifest_sha = next(iter(vet_manifest_shas))
+            expected_art_name = f"vet-imports-{checked_merge_sha}-a{latest_run_attempt}-{expected_manifest_sha}"
+            configured_vet_stores = [str(p) for p in (eco_cfg.get("vet_store_paths") or ["supply-chain"])]
+            try:
+                artifacts = client.paginate_envelope(
+                    f"repos/{repo}/actions/runs/{latest_run_id}/artifacts",
+                    "artifacts",
+                )
+            except RateLimitError:
+                raise
+            except Exception as exc:
+                unknown_reasons.append(f"vet_imports_artifact_lookup_failed:{type(exc).__name__}")
+                artifacts = []
+            if not unknown_reasons:
+                named_arts = [
+                    a for a in artifacts
+                    if isinstance(a, dict)
+                    and a.get("name") == expected_art_name
+                    and isinstance(a.get("id"), int)
+                ]
+                active_arts = [a for a in named_arts if a.get("expired") is not True]
+                if not active_arts:
+                    run_completed_dt = _parse_iso_utc(latest_run_started_at)
+                    now_art = now_utc or dt.datetime.now(dt.timezone.utc)
+                    is_expired = any(a.get("expired") is True for a in named_arts) or (
+                        run_completed_dt is not None
+                        and (now_art - run_completed_dt) >= dt.timedelta(days=VET_ARTIFACT_LEGACY_AGE_DAYS)
+                    )
+                    if is_expired:
+                        stale_reasons.append("vet_imports_artifact_expired_or_legacy")
+                    else:
+                        blocked_reasons.append("vet_imports_artifact_missing")
+                elif len(active_arts) != 1:
+                    blocked_reasons.append("vet_imports_artifact_ambiguous")
+                else:
+                    try:
+                        zip_bytes = client.download_artifact_zip(repo, int(active_arts[0]["id"]))
+                        vet_imports_files = verify_vet_imports_artifact(
+                            zip_bytes,
+                            checked_merge_sha,
+                            configured_vet_stores,
+                            expected_manifest_sha,
+                        )
+                    except RateLimitError:
+                        raise
+                    except VetArtifactValidationError as exc:
+                        blocked_reasons.append(f"vet_imports_artifact_invalid:{exc}")
+                    except Exception as exc:
+                        unknown_reasons.append(f"vet_imports_artifact_download_failed:{type(exc).__name__}")
 
     # 6b. Silence verified Dependabot Cargo cooldown drift (BN-CC12) without bypassing cooldown or merging.
     # If the ONLY review holds are compatible forward `cargo_lock_version_mismatch` entries whose resolved
@@ -2950,6 +3390,7 @@ def evaluate_pr(
 
     # 7b. If a waiting_for_vet PR ran against an older supply-chain/ tree on main, request a rebase
     # so Dependabot re-runs verify-vet against the refreshed imports.lock / audits.toml.
+    # Always inspect EVERY configured vet store because verify-vet evaluates all stores in the repo.
     vet_refresh_needed = False
     has_human_hold = any(r.startswith("human_hold_label:") for r in review_reasons)
     if (
@@ -2960,23 +3401,48 @@ def evaluate_pr(
         and checked_base_sha is not None
         and checked_base_sha != live_main_sha
     ):
-        try:
-            old_vet_sha = client.get_tree_entry_sha(
-                repo, checked_base_sha, "supply-chain", expected_type="tree"
-            )
-            new_vet_sha = client.get_tree_entry_sha(
-                repo, live_main_sha, "supply-chain", expected_type="tree"
-            )
-        except RateLimitError:
-            raise
-        except Exception as exc:
-            stale_reasons.append(f"vet_store_lookup_failed:{type(exc).__name__}")
-            old_vet_sha, new_vet_sha = None, None
-        if new_vet_sha is not None and old_vet_sha != new_vet_sha:
+        configured_vet_stores = [str(p) for p in (eco_cfg.get("vet_store_paths") or ["supply-chain"])]
+        for store_path in configured_vet_stores:
+            try:
+                old_vet_sha = client.get_tree_entry_sha(
+                    repo, checked_base_sha, store_path, expected_type="tree"
+                )
+                new_vet_sha = client.get_tree_entry_sha(
+                    repo, live_main_sha, store_path, expected_type="tree"
+                )
+            except RateLimitError:
+                raise
+            except Exception as exc:
+                stale_reasons.append(f"vet_store_lookup_failed:{type(exc).__name__}")
+                old_vet_sha, new_vet_sha = None, None
+            if new_vet_sha is not None and old_vet_sha != new_vet_sha:
+                vet_refresh_needed = True
+                if store_path == "supply-chain":
+                    stale_reasons.append(
+                        f"vet_store_updated_on_main:{(old_vet_sha or 'none')[:12]}!={new_vet_sha[:12]}"
+                    )
+                else:
+                    stale_reasons.append(
+                        f"vet_store_updated_on_main:{store_path}:{(old_vet_sha or 'none')[:12]}!={new_vet_sha[:12]}"
+                    )
+
+    # 7b-2. If a waiting_for_vet run has aged past GitHub Actions' rerun eligibility window (>=28d
+    # from the run's original created_at, which stays fixed across reruns), trigger a bounded
+    # `@dependabot rebase` so the PR receives a fresh verifier run instead of stranding.
+    aged_ref_ts = latest_run_created_at or latest_run_started_at
+    if (
+        not blocked_reasons
+        and not unknown_reasons
+        and not has_human_hold
+        and not vet_refresh_needed
+        and waiting_reasons == ["waiting_for_vet"]
+        and aged_ref_ts is not None
+    ):
+        run_created_dt = _parse_iso_utc(aged_ref_ts)
+        now_aged = now_utc or dt.datetime.now(dt.timezone.utc)
+        if run_created_dt is not None and (now_aged - run_created_dt) >= dt.timedelta(days=VET_RERUN_AGED_DAYS):
             vet_refresh_needed = True
-            stale_reasons.append(
-                f"vet_store_updated_on_main:{(old_vet_sha or 'none')[:12]}!={new_vet_sha[:12]}"
-            )
+            stale_reasons.append("vet_run_aged_for_rerun_refresh")
 
     # 7c. If a completed pre-verification setup failure (or an older unstarted PR) is also behind main,
     # rebase onto current main so a fresh verification run triggers automatically without alerting.
@@ -3058,6 +3524,7 @@ def evaluate_pr(
         commit_date=commit_date,
         deps=tuple(parsed_deps),
         existing_labels=raw_labels,
+        vet_imports_files=vet_imports_files,
     )
 
 
@@ -3473,29 +3940,171 @@ def apply_decision(
             )
 
         title, body = build_clean_squash_message(pr_number, result.ecosystem, list(result.deps))
-        try:
-            merge_resp = client.request_json(
-                "PUT",
-                f"repos/{repo}/pulls/{pr_number}/merge",
-                {
-                    "sha": result.head_sha,
-                    "merge_method": "squash",
-                    "commit_title": title,
-                    "commit_message": body,
-                },
-            )
-        except Exception as exc:
+        head_ref_name = result.head_ref or str((fresh_pr.get("head") or {}).get("ref", ""))
+        changed_vet_files: list[tuple[str, bytes]] = []
+        for rel_path, raw_bytes in result.vet_imports_files:
+            try:
+                _, _, main_text = client.get_tree_blob_text(repo, fresh_main_sha, rel_path)
+            except RateLimitError:
+                raise
+            except Exception as exc:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.UNKNOWN,
+                        reasons=result.reasons + (f"vet_imports_main_compare_failed:{type(exc).__name__}",),
+                        applied_action="aborted before merge (vet store read failed)",
+                    ),
+                    halt_repo=True,
+                    error=f"{repo}#{pr_number}: failed reading {rel_path} at {fresh_main_sha[:12]}: {exc}",
+                )
+            if main_text.encode("utf-8") != raw_bytes:
+                changed_vet_files.append((rel_path, raw_bytes))
+
+        merge_target_sha = result.head_sha
+        pushed_vet_commit = False
+        if changed_vet_files:
+            if not head_ref_name:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.UNKNOWN,
+                        reasons=result.reasons + ("missing_head_ref_for_vet_commit",),
+                        applied_action="aborted before merge (missing head ref)",
+                    ),
+                    halt_repo=True,
+                    error=f"{repo}#{pr_number}: missing head_ref for imports.lock commit",
+                )
+            try:
+                new_head_sha = client.create_commit_on_branch(
+                    repo,
+                    head_ref_name,
+                    result.head_sha,
+                    CONTROLLER_VET_COMMIT_HEADLINE,
+                    changed_vet_files,
+                )
+                merge_target_sha = new_head_sha
+                pushed_vet_commit = True
+            except Exception as exc:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.UNKNOWN,
+                        reasons=result.reasons + (f"vet_imports_commit_error:{type(exc).__name__}",),
+                        applied_action="aborted before merge (imports.lock commit failed)",
+                    ),
+                    halt_repo=True,
+                    error=f"{repo}#{pr_number}: failed creating CAS imports.lock commit: {exc}",
+                )
+
+        # Unconditionally revalidate PR invariants + head SHA first, then live main SHA immediately
+        # before EVERY merge attempt (including after retry sleep and on no-commit paths).
+        # Never force-reset the branch on failure: next sweep cleanly recovers the `[dependabot skip]` commit.
+        merge_resp: Any = None
+        merge_exc: Exception | None = None
+        max_merge_attempts = 3 if pushed_vet_commit else 1
+        for merge_attempt in range(1, max_merge_attempts + 1):
+            try:
+                pr_now = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+                now_ineligible, now_holds, _, _, fresh_labels = _check_pr_invariants(
+                    policy, repo, pr_now, fresh_main_sha
+                )
+                now_head_sha = str((pr_now.get("head") or {}).get("sha", ""))
+                if now_ineligible or now_holds or now_head_sha != merge_target_sha:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=(
+                                Decision.INELIGIBLE
+                                if now_ineligible
+                                else (Decision.REVIEW if now_holds else Decision.UNKNOWN)
+                            ),
+                            reasons=result.reasons + ("pr_state_changed_before_merge",),
+                            applied_action="aborted before merge (PR state changed)",
+                        ),
+                        merge_consumed=pushed_vet_commit,
+                        halt_repo=pushed_vet_commit,
+                    )
+                ref_now = client.get_json(f"repos/{repo}/git/ref/heads/{default_branch}")
+                live_main_now = str((ref_now.get("object") or {}).get("sha", ""))
+                if live_main_now != fresh_main_sha:
+                    return ApplyOutcome(
+                        result=dataclasses.replace(
+                            result,
+                            decision=Decision.UNKNOWN,
+                            reasons=result.reasons + ("main_advanced_before_merge",),
+                            applied_action="aborted before merge (main advanced)",
+                        ),
+                        merge_consumed=pushed_vet_commit,
+                        halt_repo=True,
+                        error=f"{repo}#{pr_number}: main advanced from {fresh_main_sha[:12]} to {live_main_now[:12]} before merge",
+                    )
+            except Exception as exc:
+                return ApplyOutcome(
+                    result=dataclasses.replace(
+                        result,
+                        decision=Decision.UNKNOWN,
+                        reasons=result.reasons + (f"pre_merge_recheck_error:{type(exc).__name__}",),
+                        applied_action="aborted before merge (recheck failed)",
+                    ),
+                    merge_consumed=pushed_vet_commit,
+                    halt_repo=True,
+                    error=f"{repo}#{pr_number}: pre-merge recheck failed: {exc}",
+                )
+            try:
+                merge_resp = client.request_json(
+                    "PUT",
+                    f"repos/{repo}/pulls/{pr_number}/merge",
+                    {
+                        "sha": merge_target_sha,
+                        "merge_method": "squash",
+                        "commit_title": title,
+                        "commit_message": body,
+                    },
+                )
+                merge_exc = None
+                break
+            except GitHubApiError as exc:
+                merge_exc = exc
+                if pushed_vet_commit and exc.status in (405, 409) and merge_attempt < max_merge_attempts:
+                    time.sleep(2.0)
+                    continue
+                break
+            except Exception as exc:
+                merge_exc = exc
+                break
+
+        # Resolve ambiguous merge errors (e.g. client timeout after server accepted merge) by re-reading PR state
+        # and verifying the merged head SHA, target repo, and base branch all match our exact merge target.
+        if merge_exc is not None:
+            try:
+                post_pr = client.get_json(f"repos/{repo}/pulls/{pr_number}")
+            except Exception:
+                post_pr = None
+            if (
+                isinstance(post_pr, dict)
+                and post_pr.get("merged") is True
+                and isinstance(post_pr.get("merge_commit_sha"), str)
+                and post_pr["merge_commit_sha"]
+                and str((post_pr.get("head") or {}).get("sha", "")) == merge_target_sha
+                and str((post_pr.get("base") or {}).get("ref", "")) == default_branch
+                and ((post_pr.get("base") or {}).get("repo") or {}).get("full_name") in (None, repo)
+            ):
+                merge_resp = {"merged": True, "sha": post_pr["merge_commit_sha"]}
+                merge_exc = None
+
+        if merge_exc is not None:
             # Ambiguous merge outcome: consume merge budget and halt further writes in this repo!
             return ApplyOutcome(
                 result=dataclasses.replace(
                     result,
                     decision=Decision.UNKNOWN,
-                    reasons=result.reasons + (f"merge_request_error:{type(exc).__name__}",),
+                    reasons=result.reasons + (f"merge_request_error:{type(merge_exc).__name__}",),
                     applied_action="merge request failed (repo halted for safety)",
                 ),
                 merge_consumed=True,
                 halt_repo=True,
-                error=f"{repo}#{pr_number}: merge request failed: {exc}",
+                error=f"{repo}#{pr_number}: merge request failed: {merge_exc}",
             )
 
         if not isinstance(merge_resp, dict) or merge_resp.get("merged") is not True:

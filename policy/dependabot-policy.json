@@ -86,7 +86,7 @@
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify-cargo", "verify-vet"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})(?: manifest (?P<manifest>[0-9a-f]{64}))?$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
         "github_actions": {
@@ -97,15 +97,15 @@
           "allowed_workflow_files": [
             ".github/workflows/codeql.yml",
             ".github/workflows/core-quality.yml",
-            ".github/workflows/dependabot-verify.yml",
-            ".github/workflows/dependency-audit.yml",
-            ".github/workflows/refresh-vet-imports.yml"
+            ".github/workflows/dependency-audit.yml"
           ],
           "allowed_workflow_write_permissions": {
             ".github/workflows/codeql.yml": ["security-events"]
           },
           "excluded_workflow_files": [
-            ".github/workflows/dependabot-overdue.yml"
+            ".github/workflows/dependabot-overdue.yml",
+            ".github/workflows/dependabot-verify.yml",
+            ".github/workflows/refresh-vet-imports.yml"
           ]
         }
       }
@@ -120,7 +120,7 @@
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify", "verify-vet"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})(?: manifest (?P<manifest>[0-9a-f]{64}))?$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
         "github_actions": {
@@ -131,17 +131,17 @@
           "allowed_workflow_files": [
             ".github/workflows/ci.yml",
             ".github/workflows/codeql.yml",
-            ".github/workflows/dependabot-verify.yml",
-            ".github/workflows/dependency-audit.yml",
-            ".github/workflows/refresh-vet-imports.yml"
+            ".github/workflows/dependency-audit.yml"
           ],
           "allowed_workflow_write_permissions": {
             ".github/workflows/codeql.yml": ["security-events"]
           },
           "excluded_workflow_files": [
             ".github/workflows/dependabot-overdue.yml",
+            ".github/workflows/dependabot-verify.yml",
             ".github/workflows/flake-update.yml",
             ".github/workflows/packages.yml",
+            ".github/workflows/refresh-vet-imports.yml",
             ".github/workflows/track-core-main.yml"
           ]
         }
@@ -157,7 +157,7 @@
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/dependabot-verify.yml",
           "required_jobs": ["verify", "verify-vet"],
-          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
+          "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})(?: manifest (?P<manifest>[0-9a-f]{64}))?$",
           "allowed_file_patterns": ["^Cargo\\.lock$"]
         },
         "github_actions": {
@@ -168,15 +168,15 @@
           "allowed_workflow_files": [
             ".github/workflows/ci.yml",
             ".github/workflows/codeql.yml",
-            ".github/workflows/dependabot-verify.yml",
-            ".github/workflows/dependency-audit.yml",
-            ".github/workflows/refresh-vet-imports.yml"
+            ".github/workflows/dependency-audit.yml"
           ],
           "allowed_workflow_write_permissions": {
             ".github/workflows/codeql.yml": ["security-events"]
           },
           "excluded_workflow_files": [
             ".github/workflows/dependabot-overdue.yml",
+            ".github/workflows/dependabot-verify.yml",
+            ".github/workflows/refresh-vet-imports.yml",
             ".github/workflows/track-core-main.yml"
           ]
         }
@@ -191,10 +191,15 @@
         "cargo": {
           "branch_prefix": "dependabot/cargo/",
           "verifier_workflow_path": ".github/workflows/check.yml",
-          "required_jobs": ["check"],
-          "step_sha_pattern": "^Run the full quality floor on (?P<sha>{sha})$",
+          "required_jobs": ["check", "verify-vet"],
+          "step_sha_pattern": "^(?:Run the full quality floor|Verify Dependabot pull request) on (?P<sha>{sha})(?: manifest (?P<manifest>[0-9a-f]{64}))?$",
           "allowed_file_patterns": [
             "^native/(refineid-android-core|refineid-rapp-android|refineid-doc-sign-android)/Cargo\\.lock$"
+          ],
+          "vet_store_paths": [
+            "native/refineid-android-core/supply-chain",
+            "native/refineid-rapp-android/supply-chain",
+            "native/refineid-doc-sign-android/supply-chain"
           ]
         },
         "gradle": {
@@ -210,7 +215,6 @@
           "required_jobs": ["verify-actions"],
           "step_sha_pattern": "^Verify Dependabot pull request on (?P<sha>{sha})$",
           "allowed_workflow_files": [
-            ".github/workflows/check.yml",
             ".github/workflows/codeql.yml",
             ".github/workflows/dependabot-verify-actions.yml",
             ".github/workflows/dependency-audit.yml"
@@ -219,7 +223,9 @@
             ".github/workflows/codeql.yml": ["security-events"]
           },
           "excluded_workflow_files": [
+            ".github/workflows/check.yml",
             ".github/workflows/dependabot-overdue.yml",
+            ".github/workflows/refresh-vet-imports.yml",
             ".github/workflows/track-core-main.yml"
           ]
         }

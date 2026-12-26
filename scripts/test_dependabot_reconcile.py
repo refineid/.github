@@ -7,10 +7,13 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime as dt
+import hashlib
+import io
 import json
 import re
 import sys
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +171,7 @@ class FakeClient:
         tree_blobs: dict[tuple[str, str, str], Any] | None = None,
         tree_entries: dict[tuple[str, str, str], Any] | None = None,
         crates_io_published: dict[tuple[str, str], Any] | None = None,
+        artifact_zips: dict[tuple[str, int], Any] | None = None,
         write_handlers: dict[tuple[str, str], Any] | None = None,
     ) -> None:
         self.json_map = json_map or {}
@@ -179,8 +183,10 @@ class FakeClient:
         self.tree_blobs = tree_blobs or {}
         self.tree_entries = tree_entries or {}
         self.crates_io_published = crates_io_published or {}
+        self.artifact_zips = artifact_zips or {}
         self.write_handlers = write_handlers or {}
         self.writes: list[tuple[str, str, dict[str, Any] | None]] = []
+        self.branch_commits: list[tuple[str, str, str, str, list[tuple[str, bytes]]]] = []
 
     def _resolve(self, val: Any) -> Any:
         if isinstance(val, Exception):
@@ -251,6 +257,34 @@ class FakeClient:
         if isinstance(val, Exception):
             raise val
         return val
+
+    def download_artifact_zip(self, repo: str, artifact_id: int) -> bytes:
+        key = (repo, artifact_id)
+        if key not in self.artifact_zips:
+            raise AssertionError(f"Unexpected download_artifact_zip {key}")
+        val = self.artifact_zips[key]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    def create_commit_on_branch(
+        self,
+        repo: str,
+        branch: str,
+        expected_head_oid: str,
+        headline: str,
+        additions: list[tuple[str, bytes]],
+    ) -> str:
+        self.branch_commits.append((repo, branch, expected_head_oid, headline, list(additions)))
+        key = ("GRAPHQL", "createCommitOnBranch")
+        if key not in self.write_handlers:
+            raise AssertionError(f"Unexpected unconfigured create_commit_on_branch {repo}:{branch}")
+        handler = self.write_handlers[key]
+        if isinstance(handler, Exception):
+            raise handler
+        if callable(handler):
+            return handler(repo, branch, expected_head_oid, headline, additions)
+        return str(handler)
 
     def request_json(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -347,6 +381,26 @@ def _make_commit(
     }
 
 
+def _make_vet_artifact_zip(
+    checked_merge_sha: str,
+    files: dict[str, bytes] | None = None,
+) -> tuple[bytes, str]:
+    file_map = files or {}
+    manifest = {
+        "schema_version": 1,
+        "checked_merge_sha": checked_merge_sha,
+        "files": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(file_map.items())},
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", manifest_bytes)
+        for k, v in sorted(file_map.items()):
+            zf.writestr(k, v)
+    return buf.getvalue(), manifest_sha
+
+
 def _make_cargo_eligible_client(
     *,
     repo: str = "refineid/core",
@@ -356,11 +410,13 @@ def _make_cargo_eligible_client(
     merge_sha: str = MERGE_SHA,
     landed_sha: str = LANDED_SHA,
     pr: dict[str, Any] | None = None,
+    vet_files: dict[str, bytes] | None = None,
     write_handlers: dict[tuple[str, str], Any] | None = None,
 ) -> tuple[FakeClient, dict[str, Any]]:
     pr_obj = pr or _make_pr(
         repo=repo, number=pr_num, head_sha=head_sha, base_sha=main_sha, merge_commit_sha=merge_sha
     )
+    vet_zip, manifest_sha = _make_vet_artifact_zip(merge_sha, vet_files)
     run_obj = {
         "id": 9001,
         "run_number": 42,
@@ -385,7 +441,10 @@ def _make_cargo_eligible_client(
         "name": "verify-vet",
         "conclusion": "success",
         "steps": [
-            {"name": f"Verify Dependabot pull request on {merge_sha}", "conclusion": "success"}
+            {
+                "name": f"Verify Dependabot pull request on {merge_sha} manifest {manifest_sha}",
+                "conclusion": "success",
+            }
         ],
     }
     client = FakeClient(
@@ -416,10 +475,16 @@ def _make_cargo_eligible_client(
                 run_obj
             ],
             (f"repos/{repo}/actions/runs/9001/attempts/1/jobs", "jobs"): [job_obj, vet_job_obj],
+            (f"repos/{repo}/actions/runs/9001/artifacts", "artifacts"): [
+                {"id": 9101, "name": f"vet-imports-{merge_sha}-a1-{manifest_sha}", "expired": False}
+            ],
         },
         tree_blobs={
             (repo, main_sha, "Cargo.lock"): ("100644", BLOB_OLD_SHA, VALID_CARGO_LOCK_OLD),
             (repo, head_sha, "Cargo.lock"): ("100644", BLOB_NEW_SHA, VALID_CARGO_LOCK_NEW),
+        },
+        artifact_zips={
+            (repo, 9101): vet_zip,
         },
         write_handlers=write_handlers,
     )
@@ -452,6 +517,21 @@ class DependabotReconcileTests(unittest.TestCase):
         bad_eco["repositories"]["refineid/core"]["ecosystems"]["npm"] = bad_eco["repositories"]["refineid/core"]["ecosystems"]["cargo"]
         with self.assertRaises(dr.PolicyValidationError):
             dr.validate_policy(bad_eco)
+
+        for bad_vpaths in (
+            [],
+            ["/supply-chain"],
+            ["native/../supply-chain"],
+            ["native/a/"],
+            ["   "],
+            ["native/a\\supply-chain"],
+            ["native/a/supply-chain", "native/a/supply-chain"],
+            ["native/a/unrelated-dir"],
+        ):
+            bad_vet = copy.deepcopy(live)
+            bad_vet["repositories"]["refineid/android"]["ecosystems"]["cargo"]["vet_store_paths"] = bad_vpaths
+            with self.assertRaises(dr.PolicyValidationError):
+                dr.validate_policy(bad_vet)
 
     # --- P1-1, P1-2, P1-3: Guarded Merge, Freshness Races, Pre-Merge Run Re-Check, Ambiguous Merge ---
 
@@ -3237,6 +3317,661 @@ checksum = "{CKSUM_SERDE_OLD}"
             ("POST", "repos/refineid/android/issues/55/comments"),
             [(m, p) for m, p, _ in c_legacy_changed.writes],
         )
+
+    def test_android_multi_store_cargo_vet_waiting_and_all_store_refresh(self) -> None:
+        policy = _make_test_policy()
+        runs_key = (
+            f"repos/refineid/android/actions/workflows/202/runs?event=pull_request&head_sha={HEAD_SHA}",
+            "workflow_runs",
+        )
+        jobs_key = ("repos/refineid/android/actions/runs/6201/attempts/1/jobs", "jobs")
+        arts_key = ("repos/refineid/android/actions/runs/6201/artifacts", "artifacts")
+        lock_path = "native/refineid-android-core/Cargo.lock"
+        core_store = "native/refineid-android-core/supply-chain"
+        rapp_store = "native/refineid-rapp-android/supply-chain"
+        old_store_sha = "1" * 64
+        new_store_sha = "2" * 64
+
+        def _make_android_vet_client(
+            *,
+            vet_passed: bool,
+            base_sha: str = MAIN_SHA,
+            checked_base: str = MAIN_SHA,
+            tree_entries: dict[tuple[str, str, str], str] | None = None,
+            jobs_override: list[dict[str, Any]] | None = None,
+        ) -> tuple[FakeClient, dict[str, Any]]:
+            pr = _make_pr(
+                repo="refineid/android",
+                number=62,
+                branch="dependabot/cargo/native/refineid-android-core/serde-1.0.220",
+                base_sha=base_sha,
+            )
+            vet_zip, manifest_sha = _make_vet_artifact_zip(MERGE_SHA, {})
+            default_jobs = [
+                {
+                    "name": "check",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"}
+                    ],
+                },
+                {
+                    "name": "verify-vet",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"number": 4, "name": "Run cargo-vet", "conclusion": "success"},
+                        {
+                            "number": 5,
+                            "name": (
+                                f"Verify Dependabot pull request on {MERGE_SHA} manifest {manifest_sha}"
+                                if vet_passed
+                                else f"Verify Dependabot pull request on {MERGE_SHA}"
+                            ),
+                            "conclusion": "success" if vet_passed else "skipped",
+                        },
+                    ],
+                },
+            ]
+            c = FakeClient(
+                json_map={
+                    "repos/refineid/android/pulls/62": pr,
+                    "repos/refineid/android/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+                    f"repos/refineid/android/git/commits/{MERGE_SHA}": {
+                        "sha": MERGE_SHA,
+                        "parents": [{"sha": checked_base}, {"sha": HEAD_SHA}],
+                    },
+                },
+                pages={
+                    "repos/refineid/android/pulls/62/commits": [_make_commit(parent_sha=checked_base)],
+                    "repos/refineid/android/pulls/62/files": [
+                        {"filename": lock_path, "status": "modified", "changes": 2, "sha": BLOB_NEW_SHA}
+                    ],
+                    "repos/refineid/android/issues/62/comments": [],
+                },
+                envelopes={
+                    runs_key: [
+                        {
+                            "id": 6201,
+                            "run_number": 1,
+                            "run_attempt": 1,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "event": "pull_request",
+                            "head_branch": pr["head"]["ref"],
+                            "head_sha": HEAD_SHA,
+                            "head_repository": {"full_name": "refineid/android"},
+                            "pull_requests": [{"number": 62}],
+                            "html_url": "https://github.com/refineid/android/actions/runs/6201",
+                        }
+                    ],
+                    jobs_key: jobs_override if jobs_override is not None else default_jobs,
+                    arts_key: [{"id": 6210, "name": f"vet-imports-{MERGE_SHA}-a1-{manifest_sha}", "expired": False}],
+                },
+                tree_blobs={
+                    ("refineid/android", checked_base, lock_path): ("100644", BLOB_OLD_SHA, VALID_CARGO_LOCK_OLD),
+                    ("refineid/android", HEAD_SHA, lock_path): ("100644", BLOB_NEW_SHA, VALID_CARGO_LOCK_NEW),
+                },
+                tree_entries=tree_entries or {},
+                artifact_zips={
+                    ("refineid/android", 6210): vet_zip,
+                },
+            )
+            return c, pr
+
+        # 1. Both `check` and `verify-vet` pass with valid artifact -> ELIGIBLE for silent auto-merge!
+        c_ok, pr_ok = _make_android_vet_client(vet_passed=True)
+        r_ok = dr.evaluate_pr(
+            c_ok, policy, "refineid/android", pr_ok, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_ok.decision, dr.Decision.ELIGIBLE, r_ok.reasons)
+
+        # 2. Unvetted PR when NO vet store changed on main -> stays WAITING (no wasted rebase)!
+        c_none, pr_none = _make_android_vet_client(
+            vet_passed=False,
+            base_sha=OTHER_MAIN_SHA,
+            checked_base=OTHER_MAIN_SHA,
+            tree_entries={
+                ("refineid/android", OTHER_MAIN_SHA, core_store): old_store_sha,
+                ("refineid/android", MAIN_SHA, core_store): old_store_sha,
+                ("refineid/android", OTHER_MAIN_SHA, rapp_store): old_store_sha,
+                ("refineid/android", MAIN_SHA, rapp_store): old_store_sha,
+            },
+        )
+        r_none = dr.evaluate_pr(
+            c_none, policy, "refineid/android", pr_none, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_none.decision, dr.Decision.WAITING)
+        self.assertIn("waiting_for_vet", r_none.reasons)
+
+        # 3. Unvetted PR when ANY configured vet store changed on main (matches repo-wide verify-vet!) -> STALE!
+        c_other, pr_other = _make_android_vet_client(
+            vet_passed=False,
+            base_sha=OTHER_MAIN_SHA,
+            checked_base=OTHER_MAIN_SHA,
+            tree_entries={
+                ("refineid/android", OTHER_MAIN_SHA, core_store): old_store_sha,
+                ("refineid/android", MAIN_SHA, core_store): old_store_sha,
+                ("refineid/android", OTHER_MAIN_SHA, rapp_store): old_store_sha,
+                ("refineid/android", MAIN_SHA, rapp_store): new_store_sha,
+            },
+        )
+        r_other = dr.evaluate_pr(
+            c_other, policy, "refineid/android", pr_other, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_other.decision, dr.Decision.STALE)
+        self.assertTrue(
+            any(r.startswith(f"vet_store_updated_on_main:{rapp_store}:") for r in r_other.reasons),
+            r_other.reasons,
+        )
+
+        # 4. Missing verify-vet job, skipped verify-vet job, or divergent SHAs across check/verify-vet ALL fail closed!
+        c_miss, pr_miss = _make_android_vet_client(
+            vet_passed=True,
+            jobs_override=[
+                {
+                    "name": "check",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [{"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"}],
+                }
+            ],
+        )
+        r_miss = dr.evaluate_pr(
+            c_miss, policy, "refineid/android", pr_miss, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_miss.decision, dr.Decision.BLOCKED)
+        self.assertIn("missing_required_jobs:verify-vet", r_miss.reasons)
+
+        c_skip, pr_skip = _make_android_vet_client(
+            vet_passed=True,
+            jobs_override=[
+                {
+                    "name": "check",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [{"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"}],
+                },
+                {"name": "verify-vet", "status": "completed", "conclusion": "skipped", "steps": []},
+            ],
+        )
+        r_skip = dr.evaluate_pr(
+            c_skip, policy, "refineid/android", pr_skip, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_skip.decision, dr.Decision.BLOCKED)
+        self.assertIn("required_job_not_success:verify-vet:skipped", r_skip.reasons)
+
+        c_div, pr_div = _make_android_vet_client(
+            vet_passed=True,
+            jobs_override=[
+                {
+                    "name": "check",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [{"number": 12, "name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"}],
+                },
+                {
+                    "name": "verify-vet",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [
+                        {"number": 5, "name": f"Verify Dependabot pull request on {OTHER_MAIN_SHA}", "conclusion": "success"}
+                    ],
+                },
+            ],
+        )
+        r_div = dr.evaluate_pr(
+            c_div, policy, "refineid/android", pr_div, MAIN_SHA, {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_div.decision, dr.Decision.BLOCKED)
+        self.assertIn("divergent_checked_sha_across_jobs:2", r_div.reasons)
+
+    def test_vet_imports_artifact_provenance_cas_commit_recovery_and_security(self) -> None:
+        policy = _make_test_policy()
+        old_imports = '# cargo-vet imports lock\n\n[[audits.mozilla.audits.serde]]\nversion = "1.0.219"\n'
+        new_imports = (
+            '# cargo-vet imports lock\n\n[[audits.mozilla.audits.serde]]\nversion = "1.0.219"\n\n'
+            '[[audits.mozilla.audits.serde]]\ndelta = "1.0.219 -> 1.0.220"\ncriteria = "safe-to-deploy"\n'
+        )
+        new_imports_bytes = new_imports.encode("utf-8")
+        new_head_sha = "9" * 64
+
+        # 1. Valid refreshed imports.lock artifact -> CAS GraphQL createCommitOnBranch + live-main check + squash-merge!
+        c_ok, pr_ok = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={
+                ("GRAPHQL", "createCommitOnBranch"): new_head_sha,
+                ("PUT", "repos/refineid/core/pulls/10/merge"): {"merged": True, "sha": LANDED_SHA},
+            },
+        )
+        c_ok.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_ok = dr.evaluate_pr(
+            c_ok, policy, "refineid/core", pr_ok, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_ok.decision, dr.Decision.ELIGIBLE, r_ok.reasons)
+        self.assertEqual(r_ok.vet_imports_files, (("supply-chain/imports.lock", new_imports_bytes),))
+        pr_after_commit = copy.deepcopy(pr_ok)
+        pr_after_commit["head"]["sha"] = new_head_sha
+        c_ok.json_sequences["repos/refineid/core/pulls/10"] = [pr_ok, pr_after_commit]
+        out_ok = dr.apply_decision(c_ok, policy, r_ok, 0, set(), now_utc=NOW_UTC)
+        self.assertFalse(out_ok.halt_repo, out_ok.error)
+        self.assertTrue(out_ok.merge_consumed)
+        self.assertEqual(len(c_ok.branch_commits), 1)
+        self.assertEqual(c_ok.branch_commits[0][2], HEAD_SHA)
+        self.assertEqual(c_ok.branch_commits[0][3], dr.CONTROLLER_VET_COMMIT_HEADLINE)
+        merge_call = [w for w in c_ok.writes if w[0] == "PUT" and w[1].endswith("/merge")][0]
+        self.assertEqual((merge_call[2] or {})["sha"], new_head_sha)
+        # Zero force-PATCH writes anywhere!
+        self.assertFalse(any(m == "PATCH" and "/git/refs/" in p for m, p, _ in c_ok.writes))
+
+        # 2. H1: main advances AFTER createCommitOnBranch (AND on no-commit path), or human hold added during commit -> aborts without merging!
+        c_adv, pr_adv = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={
+                ("GRAPHQL", "createCommitOnBranch"): new_head_sha,
+            },
+        )
+        c_adv.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_adv = dr.evaluate_pr(
+            c_adv, policy, "refineid/core", pr_adv, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        c_adv.json_sequences["repos/refineid/core/pulls/10"] = [pr_adv, pr_after_commit]
+        c_adv.json_sequences["repos/refineid/core/git/ref/heads/main"] = [
+            {"object": {"sha": MAIN_SHA}},       # pre-commit check
+            {"object": {"sha": OTHER_MAIN_SHA}}, # immediate pre-merge recheck!
+        ]
+        out_adv = dr.apply_decision(c_adv, policy, r_adv, 0, set(), now_utc=NOW_UTC)
+        self.assertTrue(out_adv.halt_repo)
+        self.assertIn("main_advanced_before_merge", out_adv.result.reasons)
+        self.assertEqual(c_adv.writes, [])
+
+        # H1b: No-commit path (empty artifact manifest) STILL runs unconditional pre-merge main recheck!
+        c_nocommit, pr_nocommit = _make_cargo_eligible_client()
+        r_nocommit = dr.evaluate_pr(
+            c_nocommit, policy, "refineid/core", pr_nocommit, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        c_nocommit.json_sequences["repos/refineid/core/git/ref/heads/main"] = [
+            {"object": {"sha": MAIN_SHA}},
+            {"object": {"sha": OTHER_MAIN_SHA}},
+        ]
+        out_nocommit = dr.apply_decision(c_nocommit, policy, r_nocommit, 0, set(), now_utc=NOW_UTC)
+        self.assertTrue(out_nocommit.halt_repo)
+        self.assertIn("main_advanced_before_merge", out_nocommit.result.reasons)
+        self.assertEqual(c_nocommit.writes, [])
+
+        # H1c: Human hold applied between createCommitOnBranch and first PUT /merge aborts cleanly!
+        c_hold_mid, pr_hold_mid = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={("GRAPHQL", "createCommitOnBranch"): new_head_sha},
+        )
+        c_hold_mid.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_hold_mid = dr.evaluate_pr(
+            c_hold_mid, policy, "refineid/core", pr_hold_mid, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        pr_held_after = copy.deepcopy(pr_after_commit)
+        pr_held_after["labels"] = [{"name": "hold"}]
+        c_hold_mid.json_sequences["repos/refineid/core/pulls/10"] = [pr_hold_mid, pr_held_after]
+        out_hold_mid = dr.apply_decision(c_hold_mid, policy, r_hold_mid, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(out_hold_mid.result.decision, dr.Decision.REVIEW)
+        self.assertIn("pr_state_changed_before_merge", out_hold_mid.result.reasons)
+        self.assertEqual(c_hold_mid.writes, [])
+
+        # 3. H2/M2: Merge timeout recovers ONLY when merged PR head matches merge_target_sha (rejects mismatched head)!
+        c_to, pr_to = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={
+                ("GRAPHQL", "createCommitOnBranch"): new_head_sha,
+                ("PUT", "repos/refineid/core/pulls/10/merge"): TimeoutError("read timed out"),
+            },
+        )
+        c_to.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_to = dr.evaluate_pr(
+            c_to, policy, "refineid/core", pr_to, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        merged_pr = copy.deepcopy(pr_after_commit)
+        merged_pr.update({"state": "closed", "merged": True, "merge_commit_sha": LANDED_SHA})
+        c_to.json_sequences["repos/refineid/core/pulls/10"] = [pr_to, pr_after_commit, merged_pr]
+        out_to = dr.apply_decision(c_to, policy, r_to, 0, set(), now_utc=NOW_UTC)
+        self.assertFalse(out_to.halt_repo, out_to.error)
+        self.assertTrue(out_to.merge_consumed)
+        self.assertIn(f"merged ({LANDED_SHA[:12]})", out_to.result.applied_action or "")
+
+        # M2 negative: Timeout where PR merged with a DIFFERENT head SHA stays UNKNOWN and halts!
+        c_to_bad, pr_to_bad = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={
+                ("GRAPHQL", "createCommitOnBranch"): new_head_sha,
+                ("PUT", "repos/refineid/core/pulls/10/merge"): TimeoutError("read timed out"),
+            },
+        )
+        c_to_bad.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_to_bad = dr.evaluate_pr(
+            c_to_bad, policy, "refineid/core", pr_to_bad, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        mismatched_merged = copy.deepcopy(pr_to_bad)
+        mismatched_merged.update({"state": "closed", "merged": True, "merge_commit_sha": LANDED_SHA})
+        c_to_bad.json_sequences["repos/refineid/core/pulls/10"] = [pr_to_bad, pr_after_commit, mismatched_merged]
+        out_to_bad = dr.apply_decision(c_to_bad, policy, r_to_bad, 0, set(), now_utc=NOW_UTC)
+        self.assertTrue(out_to_bad.halt_repo)
+        self.assertEqual(out_to_bad.result.decision, dr.Decision.UNKNOWN)
+
+        # 4. M1: Interrupted controller intermediate commit (2 commits: Dependabot + bot [dependabot skip] imports.lock)
+        #    recovers cleanly to STALE -> @dependabot rebase, while a rogue/human 2nd commit still fails closed to REVIEW!
+        bot_commit = {
+            "sha": new_head_sha,
+            "author": {"login": policy["app_bot_login"]},
+            "committer": {"login": "web-flow"},
+            "parents": [{"sha": HEAD_SHA}],
+            "commit": {
+                "message": dr.CONTROLLER_VET_COMMIT_HEADLINE,
+                "committer": {"date": "2026-12-13T17:10:00Z"},
+                "verification": {"verified": True},
+            },
+        }
+        pr_rec = _make_pr(head_sha=new_head_sha, commits=2, changed_files=2)
+        c_rec, _ = _make_cargo_eligible_client(pr=pr_rec, head_sha=new_head_sha)
+        c_rec.pages["repos/refineid/core/pulls/10/commits"] = [_make_commit(sha=HEAD_SHA, parent_sha=MAIN_SHA), bot_commit]
+        c_rec.pages["repos/refineid/core/pulls/10/files"] = [
+            {"filename": "Cargo.lock", "status": "modified", "changes": 4, "sha": BLOB_NEW_SHA},
+            {"filename": "supply-chain/imports.lock", "status": "modified", "changes": 3, "sha": "7" * 64},
+        ]
+        c_rec.json_map[f"repos/refineid/core/compare/{HEAD_SHA}...{new_head_sha}"] = {
+            "files": [{"filename": "supply-chain/imports.lock", "status": "modified"}]
+        }
+        r_rec = dr.evaluate_pr(
+            c_rec, policy, "refineid/core", pr_rec, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_rec.decision, dr.Decision.STALE, r_rec.reasons)
+        self.assertIn("recovered_interrupted_vet_imports_commit", r_rec.reasons)
+
+        # Rogue file in 2nd commit MUST NOT recover -> REVIEW!
+        c_rec.json_map[f"repos/refineid/core/compare/{HEAD_SHA}...{new_head_sha}"] = {
+            "files": [{"filename": "supply-chain/config.toml", "status": "modified"}]
+        }
+        r_rogue = dr.evaluate_pr(
+            c_rec, policy, "refineid/core", pr_rec, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_rogue.decision, dr.Decision.REVIEW, r_rogue.reasons)
+        self.assertIn("multi_commit_pr:2", r_rogue.reasons)
+
+        # 5. H3: Sibling-job spoofed artifact with internally consistent digests is REJECTED because
+        #    manifest.json SHA-256 does not match the digest bound in verify-vet's step name!
+        c_spoof, pr_spoof = _make_cargo_eligible_client()
+        spoof_zip, _spoof_sha = _make_vet_artifact_zip(MERGE_SHA, {"supply-chain/imports.lock": new_imports_bytes})
+        c_spoof.artifact_zips[("refineid/core", 9101)] = spoof_zip
+        r_spoof = dr.evaluate_pr(
+            c_spoof, policy, "refineid/core", pr_spoof, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_spoof.decision, dr.Decision.BLOCKED)
+        self.assertIn("vet_imports_artifact_invalid:manifest_digest_mismatch", r_spoof.reasons)
+
+        # 6. M5: Expired artifact (e.g. after >7d hold) or pre-rollout run without manifest SHA -> STALE (bounded recovery)!
+        c_exp, pr_exp = _make_cargo_eligible_client()
+        c_exp.envelopes[("repos/refineid/core/actions/runs/9001/artifacts", "artifacts")][0]["expired"] = True
+        r_exp = dr.evaluate_pr(
+            c_exp, policy, "refineid/core", pr_exp, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_exp.decision, dr.Decision.STALE, r_exp.reasons)
+        self.assertIn("vet_imports_artifact_expired_or_legacy", r_exp.reasons)
+
+        c_legacy, pr_legacy = _make_cargo_eligible_client()
+        c_legacy.envelopes[("repos/refineid/core/actions/runs/9001/attempts/1/jobs", "jobs")][1]["steps"] = [
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "success"}
+        ]
+        r_legacy = dr.evaluate_pr(
+            c_legacy, policy, "refineid/core", pr_legacy, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_legacy.decision, dr.Decision.STALE, r_legacy.reasons)
+        self.assertIn("vet_imports_artifact_expired_or_legacy", r_legacy.reasons)
+
+        # Freshly missing artifact on a new manifest-bound run still fails closed as BLOCKED!
+        c_no_art, pr_no_art = _make_cargo_eligible_client()
+        c_no_art.envelopes[("repos/refineid/core/actions/runs/9001/artifacts", "artifacts")] = []
+        r_no_art = dr.evaluate_pr(
+            c_no_art, policy, "refineid/core", pr_no_art, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_no_art.decision, dr.Decision.BLOCKED)
+        self.assertIn("vet_imports_artifact_missing", r_no_art.reasons)
+
+        # 7. L3: Comprehensive ZIP & manifest security rejection tests!
+        z_bad_sha, m_bad_sha = _make_vet_artifact_zip(OTHER_MAIN_SHA, {})
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "checked_merge_sha_mismatch"):
+            dr.verify_vet_imports_artifact(z_bad_sha, MERGE_SHA, ["supply-chain"], m_bad_sha)
+
+        z_disallowed, m_disallowed = _make_vet_artifact_zip(MERGE_SHA, {"supply-chain/config.toml": b"[cargo-vet]\n"})
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "disallowed_import_path"):
+            dr.verify_vet_imports_artifact(z_disallowed, MERGE_SHA, ["supply-chain"], m_disallowed)
+
+        z_bad_keys, m_bad_keys = _make_vet_artifact_zip(MERGE_SHA, {"supply-chain/imports.lock": b"[exemptions]\n"})
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "unexpected_imports_keys"):
+            dr.verify_vet_imports_artifact(z_bad_keys, MERGE_SHA, ["supply-chain"], m_bad_keys)
+
+        z_bad_toml, m_bad_toml = _make_vet_artifact_zip(MERGE_SHA, {"supply-chain/imports.lock": b"not = [valid\n"})
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "invalid_imports_toml"):
+            dr.verify_vet_imports_artifact(z_bad_toml, MERGE_SHA, ["supply-chain"], m_bad_toml)
+
+        # File digest mismatch inside manifest
+        bad_dig_manifest = json.dumps(
+            {"schema_version": 1, "checked_merge_sha": MERGE_SHA, "files": {"supply-chain/imports.lock": "0" * 64}}
+        ).encode("utf-8")
+        dig_buf = io.BytesIO()
+        with zipfile.ZipFile(dig_buf, "w") as zf:
+            zf.writestr("manifest.json", bad_dig_manifest)
+            zf.writestr("supply-chain/imports.lock", new_imports_bytes)
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "digest_mismatch"):
+            dr.verify_vet_imports_artifact(
+                dig_buf.getvalue(), MERGE_SHA, ["supply-chain"], hashlib.sha256(bad_dig_manifest).hexdigest()
+            )
+
+        # Duplicate member
+        dup_buf = io.BytesIO()
+        with zipfile.ZipFile(dup_buf, "w") as zf:
+            zf.writestr("manifest.json", b"{}")
+            zf.writestr("manifest.json", b"{}")
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "duplicate_member"):
+            dr.verify_vet_imports_artifact(dup_buf.getvalue(), MERGE_SHA, ["supply-chain"], "0" * 64)
+
+        # Path traversal
+        trav_buf = io.BytesIO()
+        with zipfile.ZipFile(trav_buf, "w") as zf:
+            zf.writestr("../escape.txt", b"x")
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "unsafe_member_path"):
+            dr.verify_vet_imports_artifact(trav_buf.getvalue(), MERGE_SHA, ["supply-chain"], "0" * 64)
+
+        # Directory count overflow
+        dir_buf = io.BytesIO()
+        with zipfile.ZipFile(dir_buf, "w") as zf:
+            for i in range(dr.VET_ARTIFACT_MAX_FILES + 1):
+                zf.writestr(f"d{i}/", b"")
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "too_many_files"):
+            dr.verify_vet_imports_artifact(dir_buf.getvalue(), MERGE_SHA, ["supply-chain"], "0" * 64)
+
+        # Symlink member
+        sym_buf = io.BytesIO()
+        with zipfile.ZipFile(sym_buf, "w") as zf:
+            zi = zipfile.ZipInfo("manifest.json")
+            zi.external_attr = (0o120777 << 16)
+            zf.writestr(zi, b"{}")
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "symlink_member"):
+            dr.verify_vet_imports_artifact(sym_buf.getvalue(), MERGE_SHA, ["supply-chain"], "0" * 64)
+
+        # Oversized ZIP
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "zip_oversized"):
+            dr.verify_vet_imports_artifact(b"x" * (dr.VET_ARTIFACT_MAX_ZIP_BYTES + 1), MERGE_SHA, ["supply-chain"], "0" * 64)
+
+        # Bounded decompression (highly compressible payload > VET_ARTIFACT_MAX_UNCOMPRESSED_BYTES)
+        bomb_buf = io.BytesIO()
+        with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", b"a" * (dr.VET_ARTIFACT_MAX_UNCOMPRESSED_BYTES + 64))
+        with self.assertRaisesRegex(dr.VetArtifactValidationError, "uncompressed_oversized"):
+            dr.verify_vet_imports_artifact(bomb_buf.getvalue(), MERGE_SHA, ["supply-chain"], "0" * 64)
+
+        self.assertTrue(dr._is_allowed_artifact_redirect("https://productionresultssa0.blob.core.windows.net/x"))
+        self.assertTrue(dr._is_allowed_artifact_redirect("https://objects.githubusercontent.com/x"))
+        self.assertFalse(dr._is_allowed_artifact_redirect("http://productionresultssa0.blob.core.windows.net/x"))
+        self.assertFalse(dr._is_allowed_artifact_redirect("https://evil.example/artifact.zip"))
+
+        # 8. M1: Aged waiting-for-vet run (>=28d from original created_at, even when a recent rerun
+        #    updated run_started_at!) triggers bounded STALE rebase so PR gets a fresh rerun-eligible run!
+        c_aged, pr_aged = _make_cargo_eligible_client()
+        runs_key = (f"repos/refineid/core/actions/workflows/101/runs?event=pull_request&head_sha={HEAD_SHA}", "workflow_runs")
+        c_aged.envelopes[runs_key][0]["created_at"] = (NOW_UTC - dt.timedelta(days=29)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c_aged.envelopes[runs_key][0]["run_started_at"] = (NOW_UTC - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        c_aged.envelopes[("repos/refineid/core/actions/runs/9001/attempts/1/jobs", "jobs")][1]["steps"] = [
+            {"name": f"Verify Dependabot pull request on {MERGE_SHA}", "conclusion": "skipped"}
+        ]
+        r_aged = dr.evaluate_pr(
+            c_aged, policy, "refineid/core", pr_aged, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_aged.decision, dr.Decision.STALE, r_aged.reasons)
+        self.assertIn("vet_run_aged_for_rerun_refresh", r_aged.reasons)
+
+        # 8b. M2 (Pass 4): Pre-onboarding Android Cargo run (missing verify-vet because checked_base_sha
+        #     predates native/*/supply-chain/ on main) recovers cleanly to STALE -> bounded rebase once
+        #     live main has all configured vet stores; a post-onboarding run missing verify-vet stays BLOCKED!
+        android_live = _load_live_policy()
+        android_stores = android_live["repositories"]["refineid/android"]["ecosystems"]["cargo"]["vet_store_paths"]
+        android_pr = _make_pr(
+            repo="refineid/android",
+            number=55,
+            branch="dependabot/cargo/native/refineid-android-core/serde-1.0.220",
+            head_sha=HEAD_SHA,
+            base_sha=OTHER_MAIN_SHA,
+            merge_commit_sha=MERGE_SHA,
+        )
+        android_pre_client = FakeClient(
+            json_map={
+                "repos/refineid/android/pulls/55": android_pr,
+                "repos/refineid/android/git/ref/heads/main": {"object": {"sha": MAIN_SHA}},
+                f"repos/refineid/android/git/commits/{MERGE_SHA}": {
+                    "sha": MERGE_SHA,
+                    "parents": [{"sha": OTHER_MAIN_SHA}, {"sha": HEAD_SHA}],
+                },
+            },
+            pages={
+                "repos/refineid/android/pulls/55/commits": [
+                    _make_commit(sha=HEAD_SHA, parent_sha=OTHER_MAIN_SHA, date="2026-12-13T17:00:00Z")
+                ],
+                "repos/refineid/android/pulls/55/files": [
+                    {
+                        "filename": "native/refineid-android-core/Cargo.lock",
+                        "status": "modified",
+                        "changes": 2,
+                        "sha": BLOB_NEW_SHA,
+                    }
+                ],
+                "repos/refineid/android/issues/55/comments": [],
+            },
+            envelopes={
+                (
+                    f"repos/refineid/android/actions/workflows/202/runs?event=pull_request&head_sha={HEAD_SHA}",
+                    "workflow_runs",
+                ): [
+                    {
+                        "id": 9551,
+                        "run_number": 55,
+                        "run_attempt": 1,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "event": "pull_request",
+                        "created_at": "2026-12-13T17:01:00Z",
+                        "run_started_at": "2026-12-13T17:01:00Z",
+                        "head_branch": android_pr["head"]["ref"],
+                        "head_sha": HEAD_SHA,
+                        "head_repository": {"full_name": "refineid/android"},
+                        "pull_requests": [{"number": 55}],
+                        "html_url": "https://github.com/refineid/android/actions/runs/9551",
+                    }
+                ],
+                ("repos/refineid/android/actions/runs/9551/attempts/1/jobs", "jobs"): [
+                    {
+                        "name": "check",
+                        "conclusion": "success",
+                        "steps": [
+                            {"name": f"Run the full quality floor on {MERGE_SHA}", "conclusion": "success"},
+                        ],
+                    }
+                ],
+            },
+            tree_blobs={
+                ("refineid/android", OTHER_MAIN_SHA, "native/refineid-android-core/Cargo.lock"): (
+                    "100644",
+                    BLOB_OLD_SHA,
+                    VALID_CARGO_LOCK_OLD,
+                ),
+                ("refineid/android", HEAD_SHA, "native/refineid-android-core/Cargo.lock"): (
+                    "100644",
+                    BLOB_NEW_SHA,
+                    VALID_CARGO_LOCK_NEW,
+                ),
+            },
+            tree_entries={
+                **{("refineid/android", MAIN_SHA, sp): f"1{i}" * 20 for i, sp in enumerate(android_stores)},
+                # Pre-onboarding checked_base_sha has NO supply-chain/ trees yet!
+                **{("refineid/android", OTHER_MAIN_SHA, sp): None for sp in android_stores},
+            },
+        )
+        r_pre = dr.evaluate_pr(
+            android_pre_client,
+            android_live,
+            "refineid/android",
+            android_pr,
+            MAIN_SHA,
+            {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_pre.decision, dr.Decision.STALE, r_pre.reasons)
+        self.assertIn("pre_onboarding_missing_verify_vet", r_pre.reasons)
+
+        # Post-onboarding run missing verify-vet (checked_base_sha ALREADY has all vet stores) stays BLOCKED!
+        for i, sp in enumerate(android_stores):
+            android_pre_client.tree_entries[("refineid/android", OTHER_MAIN_SHA, sp)] = f"2{i}" * 20
+        r_post_missing = dr.evaluate_pr(
+            android_pre_client,
+            android_live,
+            "refineid/android",
+            android_pr,
+            MAIN_SHA,
+            {".github/workflows/check.yml": 202},
+            now_utc=NOW_UTC,
+            mergeable_retry_delay_s=0.0,
+        )
+        self.assertEqual(r_post_missing.decision, dr.Decision.BLOCKED, r_post_missing.reasons)
+        self.assertIn("missing_required_jobs:verify-vet", r_post_missing.reasons)
+
+        # 9. H2: Policy holds authoritative vet-artifact-producing workflows for manual review across all 4 Rust repos!
+        live = _load_live_policy()
+        for rname, wf_list in (
+            ("refineid/core", (".github/workflows/dependabot-verify.yml", ".github/workflows/refresh-vet-imports.yml")),
+            ("refineid/unix", (".github/workflows/dependabot-verify.yml", ".github/workflows/refresh-vet-imports.yml")),
+            ("refineid/windows", (".github/workflows/dependabot-verify.yml", ".github/workflows/refresh-vet-imports.yml")),
+            ("refineid/android", (".github/workflows/check.yml", ".github/workflows/refresh-vet-imports.yml")),
+        ):
+            gh_eco = live["repositories"][rname]["ecosystems"]["github_actions"]
+            for wf_path in wf_list:
+                self.assertNotIn(wf_path, gh_eco["allowed_workflow_files"])
+                self.assertIn(wf_path, gh_eco["excluded_workflow_files"])
 
 
 if __name__ == "__main__":
