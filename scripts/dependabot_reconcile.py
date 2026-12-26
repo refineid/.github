@@ -4088,7 +4088,7 @@ def apply_decision(
         # Never force-reset the branch on failure: next sweep cleanly recovers the `[dependabot skip]` commit.
         merge_resp: Any = None
         merge_exc: Exception | None = None
-        max_merge_attempts = 3 if pushed_vet_commit else 1
+        max_merge_attempts = 5 if pushed_vet_commit else 1
         for merge_attempt in range(1, max_merge_attempts + 1):
             try:
                 pr_now = client.get_json(f"repos/{repo}/pulls/{pr_number}")
@@ -4096,6 +4096,18 @@ def apply_decision(
                     policy, repo, pr_now, fresh_main_sha
                 )
                 now_head_sha = str((pr_now.get("head") or {}).get("sha", ""))
+                if (
+                    pushed_vet_commit
+                    and not now_ineligible
+                    and not now_holds
+                    and now_head_sha == result.head_sha
+                    and merge_attempt < max_merge_attempts
+                ):
+                    # GitHub REST `pulls/{n}.head.sha` can briefly lag behind GraphQL
+                    # `createCommitOnBranch`; wait for the exact pre-commit head to sync
+                    # without tolerating holds, ineligibility, or any third SHA.
+                    time.sleep(2.0)
+                    continue
                 if now_ineligible or now_holds or now_head_sha != merge_target_sha:
                     return ApplyOutcome(
                         result=dataclasses.replace(

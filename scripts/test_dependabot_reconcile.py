@@ -13,6 +13,7 @@ import json
 import re
 import sys
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -3639,6 +3640,50 @@ checksum = "{CKSUM_SERDE_OLD}"
         self.assertEqual(out_hold_mid.result.decision, dr.Decision.REVIEW)
         self.assertIn("pr_state_changed_before_merge", out_hold_mid.result.reasons)
         self.assertEqual(c_hold_mid.writes, [])
+
+        # H1d: Stale REST pulls/{n}.head.sha immediately after createCommitOnBranch retries until synced,
+        # while any unexpected third SHA still aborts immediately without merging.
+        c_lag, pr_lag = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={
+                ("GRAPHQL", "createCommitOnBranch"): new_head_sha,
+                ("PUT", "repos/refineid/core/pulls/10/merge"): {"merged": True, "sha": LANDED_SHA},
+            },
+        )
+        c_lag.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_lag = dr.evaluate_pr(
+            c_lag, policy, "refineid/core", pr_lag, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        # pre-commit check sees pr_lag, first two post-commit rechecks still see pre-commit head, third syncs.
+        c_lag.json_sequences["repos/refineid/core/pulls/10"] = [pr_lag, pr_lag, pr_lag, pr_after_commit]
+        with unittest.mock.patch.object(dr.time, "sleep"):
+            out_lag = dr.apply_decision(c_lag, policy, r_lag, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(out_lag.result.decision, dr.Decision.ELIGIBLE)
+        self.assertTrue(out_lag.merge_consumed)
+        self.assertFalse(out_lag.halt_repo, out_lag.error)
+        merge_lag = [w for w in c_lag.writes if w[0] == "PUT" and w[1].endswith("/merge")]
+        self.assertEqual(len(merge_lag), 1)
+        self.assertEqual((merge_lag[0][2] or {})["sha"], new_head_sha)
+
+        c_third, pr_third = _make_cargo_eligible_client(
+            vet_files={"supply-chain/imports.lock": new_imports_bytes},
+            write_handlers={("GRAPHQL", "createCommitOnBranch"): new_head_sha},
+        )
+        c_third.tree_blobs[("refineid/core", MAIN_SHA, "supply-chain/imports.lock")] = ("100644", "5" * 64, old_imports)
+        r_third = dr.evaluate_pr(
+            c_third, policy, "refineid/core", pr_third, MAIN_SHA, {".github/workflows/dependabot-verify.yml": 101},
+            now_utc=NOW_UTC, mergeable_retry_delay_s=0.0,
+        )
+        pr_third_sha = copy.deepcopy(pr_after_commit)
+        pr_third_sha["head"]["sha"] = "f" * 64
+        c_third.json_sequences["repos/refineid/core/pulls/10"] = [pr_third, pr_third_sha]
+        with unittest.mock.patch.object(dr.time, "sleep") as sleep_mock:
+            out_third = dr.apply_decision(c_third, policy, r_third, 0, set(), now_utc=NOW_UTC)
+        self.assertEqual(out_third.result.decision, dr.Decision.UNKNOWN)
+        self.assertIn("pr_state_changed_before_merge", out_third.result.reasons)
+        self.assertEqual(c_third.writes, [])
+        sleep_mock.assert_not_called()
 
         # 3. H2/M2: Merge timeout recovers ONLY when merged PR head matches merge_target_sha (rejects mismatched head)!
         c_to, pr_to = _make_cargo_eligible_client(
